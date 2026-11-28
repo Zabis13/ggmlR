@@ -273,7 +273,20 @@ ag_backward_resident <- function(on = TRUE) {
                        "transpose", "softmax", "scale", "mul", "flash_attn",
                        "sub", "log", "sum", "log_softmax", "slice_rows",
                        "concat_rows", "silu", "rms_norm", "conv2d", "reshape", "permute", "conv_transpose2d",
-                       "layer_norm", "pow", "embedding", "batch_norm")
+                       "layer_norm", "pow", "embedding", "batch_norm", "pool2d",
+                       "scatter_add")
+
+# Ops whose graph-backward rule is checked under an f16 compute dtype: every
+# f16 snapshot it reads either goes to a kernel that takes f16 (and
+# accumulates in f32) or is cast to F32 first, and no arithmetic node it
+# builds is F16 (tests/testthat/test-ag-f16-graph-bwd.R checks the node types).
+# A whitelist on purpose: an op not listed sends an f16 tape to the closures.
+.AG_BWD_GRAPH_OPS_F16 <- c("matmul", "add", "loss_const", "elemwise_mul",
+                           "transpose", "softmax", "scale", "mul", "flash_attn",
+                           "sub", "log", "sum", "log_softmax", "slice_rows",
+                           "concat_rows", "silu", "rms_norm", "conv2d", "reshape",
+                           "permute", "conv_transpose2d", "layer_norm", "pow",
+                           "embedding", "batch_norm", "pool2d", "scatter_add")
 
 # Does the current device backend run GGML_OP_GET_ROWS_BACK (ag_embedding's
 # rule)? On Vulkan it needs float atomics, which not every device has. Asked
@@ -302,13 +315,22 @@ ag_backward_resident <- function(on = TRUE) {
   if (!length(nodes)) return("empty tape")
   if (!identical(.ag_device_state$device, "gpu")) return("device is not gpu")
   if (is.null(.ag_device_state$backend))          return("no backend")
-  # The graph's constants are built in the compute dtype, and not every rule
-  # has an f16/bf16 kernel on Vulkan (out_prod is f32-only), so an f16 tape used
-  # to abort inside the graph and fall back through the error handler -- hidden.
-  # Refuse it up front, by name: the closures compute the gradient in double.
+  # f16: the graph keeps g, constants and accumulated gradients in F32 and
+  # reads the f16 forward snapshots with kernels that take them (out_prod,
+  # norm/silu backward, im2col, pool2d_back, flash_attn_back -- f16 in, f32
+  # accumulate). Only ops whose rule is known to do that are admitted: a new
+  # op is refused until it is added to .AG_BWD_GRAPH_OPS_F16, by name, rather
+  # than running with an f16 operand nothing checked. Other dtypes (bf16 has
+  # no Vulkan compute path) are refused as before.
   cd <- .ag_compute_dtype()
-  if (!identical(cd, "f32"))
-    return(paste0("compute dtype ", cd, ": the graph backward runs in f32 only"))
+  if (!cd %in% c("f32", "f16"))
+    return(paste0("compute dtype ", cd, ": the graph backward runs in f32 or f16 only"))
+  if (identical(cd, "f16")) {
+    for (nd in nodes) {
+      if (!is.null(nd$op) && !nd$op %in% .AG_BWD_GRAPH_OPS_F16)
+        return(paste0("compute dtype f16: op ", nd$op, " has no f16 rule"))
+    }
+  }
 
   for (nd in nodes) {
     if (is.null(nd$op)) return("tape node has no op record")
@@ -447,7 +469,10 @@ ag_backward_profile_report <- function() {
   }
 
   backend   <- .ag_device_state$backend
-  ggml_type <- .ag_dtype_to_ggml(.ag_compute_dtype())
+  # Constants (the seed, ones, uploaded snapshots), templates and every
+  # gradient are F32 whatever the compute dtype: with f16 only the forward
+  # snapshots that arrive as handles stay F16, read by kernels that take them.
+  ggml_type <- GGML_TYPE_F32
 
   prof <- isTRUE(.ag_bwd$prof)
   acc  <- list()
@@ -498,7 +523,19 @@ ag_backward_profile_report <- function() {
   # id -> graph node holding that tensor's accumulated gradient
   gnodes <- new.env(hash = TRUE, parent = emptyenv())
 
+  # A snapshot as F32: for rules whose arithmetic runs on the snapshot itself
+  # (softmax's p, pow's x, ...), so that no intermediate is F16. A no-op under
+  # f32.
+  const32 <- function(m) {
+    t <- const(m)
+    if (ggml_tensor_type(t) != GGML_TYPE_F32) ggml_cast(ctx, t, GGML_TYPE_F32) else t
+  }
+
   accumulate <- function(key, node) {
+    # Every gradient is F32: a contribution built from an f16 snapshot is cast
+    # before it is stored or summed, so a tensor used twice adds its parts in
+    # f32 and the g handed to the next rule is always F32.
+    if (ggml_tensor_type(node) != GGML_TYPE_F32) node <- ggml_cast(ctx, node, GGML_TYPE_F32)
     prev <- get0(key, envir = gnodes)
     assign(key, if (is.null(prev)) node else ggml_add(ctx, prev, node),
            envir = gnodes)
@@ -607,10 +644,11 @@ ag_backward_profile_report <- function() {
       fb <- get0(as.character(nd$output_id), envir = fused_bias, inherits = FALSE)
       if (!is.null(fb)) {
         # dW and db of a dense layer in one node: [m, k + 1], dW the first k
-        # columns, db the last; both contiguous, so plain views. F32 only --
-        # with an f16/bf16 compute dtype the two take the separate path.
+        # columns, db the last; both contiguous, so plain views. xs may be the
+        # f16 forward snapshot (the kernel reads an F16 src1); g is F32.
         xs <- const(nd$b_snap)
-        if (ggml_tensor_type(g) == GGML_TYPE_F32 && ggml_tensor_type(xs) == GGML_TYPE_F32) {
+        if (ggml_tensor_type(g) == GGML_TYPE_F32 &&
+            ggml_tensor_type(xs) %in% c(GGML_TYPE_F32, GGML_TYPE_F16)) {
           r   <- ggml_out_prod_rowsum(ctx, g, xs)
           .ag_bwd$fused_bias <- (.ag_bwd$fused_bias %||% 0L) + 1L   # for tests
           sh  <- ggml_tensor_shape(r)
@@ -689,7 +727,7 @@ ag_backward_profile_report <- function() {
       x <- inp$x
       if (is_ag_tensor(x) && isTRUE(x$requires_grad)) {
         p  <- as.double(nd$p)
-        xs <- const(nd$x_snap)
+        xs <- const32(nd$x_snap)   # pow builds its arithmetic on x: in F32
         dx <- if (p == 0) {
           ggml_scale(ctx, g, 0)
         } else if (p == 1) {
@@ -704,6 +742,37 @@ ag_backward_profile_report <- function() {
           ggml_scale(ctx, ggml_mul(ctx, g, xp), p)
         }
         accumulate(as.character(x$id), dx)
+      }
+
+    } else if (identical(nd$op, "scatter_add")) {
+      # ag_scatter_add (R/ag_scatter.R): the adjoint of scatter-add is the
+      # column gather, dx = g[, index + 1] -- one ggml_get_rows, no atomics.
+      # The index is a host vector (uploaded as a constant) or the device
+      # tensor the forward used, clamped the same way.
+      x <- inp$x
+      if (is_ag_tensor(x) && isTRUE(x$requires_grad)) {
+        gc  <- if (ggml_is_contiguous(g)) g else ggml_cont(ctx, g)
+        ids <- .ag_scatter_ids(ctx, const(nd$idx), nd$n_idx, nd$size)
+        accumulate(as.character(x$id), ggml_get_rows(ctx, gc, ids))
+      }
+
+    } else if (identical(nd$op, "pool2d")) {
+      # ag_max_pool2d / ag_avg_pool2d (R/ag_pool.R): one ggml_pool_2d_back on
+      # the images as [W, H, C, B] -- g [C*OH*OW, B] as [OW, OH, C, B], the
+      # forward input from its snapshot -- giving [W, H, C, B], i.e. dx. Max
+      # routes each gradient to the window's first maximum, avg spreads it
+      # over the positions inside divided by KH*KW, as the host closure does.
+      x <- inp$x
+      if (is_ag_tensor(x) && isTRUE(x$requires_grad)) {
+        cf <- nd$conf; B <- nd$batch
+        gc <- if (ggml_is_contiguous(g)) g else ggml_cont(ctx, g)
+        g4 <- ggml_reshape_4d(ctx, gc, cf$OW, cf$OH, cf$IC, B)
+        x4 <- ggml_reshape_4d(ctx, const(nd$x_snap), cf$IW, cf$IH, cf$IC, B)
+        dx4 <- ggml_pool_2d_back(ctx, g4, x4, .ag_pool_ggml_op(nd$pool),
+                                 k0 = cf$KW, k1 = cf$KH, s0 = cf$sW, s1 = cf$sH,
+                                 p0 = cf$pW, p1 = cf$pH)
+        accumulate(as.character(x$id),
+                   ggml_reshape_2d(ctx, dx4, cf$IW * cf$IH * cf$IC, B))
       }
 
     } else if (identical(nd$op, "batch_norm")) {
@@ -837,7 +906,8 @@ ag_backward_profile_report <- function() {
         accumulate(as.character(X$id), ggml_reshape_2d(ctx, y, cf$OW * cf$OH * cf$OC, B))
       }
       if (need(Wt)) {
-        x4 <- ggml_reshape_4d(ctx, const(nd$x_snap), cf$OW, cf$OH, cf$OC, B)
+        # F32: out_prod takes an f16 operand only as src1, and xt is src0 here
+        x4 <- ggml_reshape_4d(ctx, const32(nd$x_snap), cf$OW, cf$OH, cf$OC, B)
         xt <- ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, x4, 1L, 2L, 0L, 3L)),
                               cf$OC, P * B)                           # [IC_t, P*B]
         accumulate(as.character(Wt$id), ggml_out_prod(ctx, xt, cols))
@@ -857,7 +927,7 @@ ag_backward_profile_report <- function() {
       # on it. p [n,c] * sum_rows(g) [1,c] broadcasts like softmax's rule.
       x <- inp$x
       if (is_ag_tensor(x) && isTRUE(x$requires_grad)) {
-        p <- ggml_exp(ctx, const(nd$y_snap))
+        p <- ggml_exp(ctx, const32(nd$y_snap))
         accumulate(as.character(x$id),
                    ggml_sub(ctx, g, ggml_mul(ctx, p, ggml_sum_rows(ctx, g))))
       }
@@ -988,7 +1058,7 @@ ag_backward_profile_report <- function() {
       # verified on this backend rather than assumed.
       x <- inp$x
       if (is_ag_tensor(x) && isTRUE(x$requires_grad)) {
-        p   <- const(nd$p_snap)
+        p   <- const32(nd$p_snap)
         dot <- ggml_sum_rows(ctx, ggml_mul(ctx, p, g))      # [1, n]
         accumulate(as.character(x$id),
                    ggml_mul(ctx, p, ggml_sub(ctx, g, dot)))
@@ -1043,7 +1113,7 @@ ag_backward_profile_report <- function() {
       # explicitly rather than relying on ggml_mul's broadcast.
       tgt <- inp[[1L]]
       if (is_ag_tensor(tgt) && isTRUE(tgt$requires_grad)) {
-        gm <- ggml_scale(ctx, const(nd$gmat), nd$gscale)
+        gm <- ggml_scale(ctx, const32(nd$gmat), nd$gscale)
         if (!identical(nd$output_id, loss$id))
           gm <- ggml_mul(ctx, gm, ggml_repeat(ctx, g, gm))
         accumulate(as.character(tgt$id), gm)
@@ -1106,6 +1176,15 @@ ag_backward_profile_report <- function() {
   on.exit(ggml_free(gb$ctx), add = TRUE)
   graph <- gb$graph
   if (prof) { acc <- .ag_bwd_prof_add(acc, "build", tk); tk <- Sys.time() }
+  # For tests: "OP:type" of every node, so the f16 path can be checked for an
+  # F16 arithmetic node (a rule that let an f16 snapshot lead a binary op).
+  if (isTRUE(.ag_bwd$record_types)) {
+    .ag_bwd$last_node_types <- vapply(seq_len(ggml_graph_n_nodes(graph)) - 1L,
+      function(i) {
+        t <- ggml_graph_node(graph, i)
+        paste0(ggml_op_desc(t), ":", ggml_tensor_type(t))
+      }, character(1))
+  }
 
   .ag_graph_compute(backend, graph, "graph backward")
   if (prof) { acc <- .ag_bwd_prof_add(acc, "compute", tk); tk <- Sys.time() }

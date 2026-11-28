@@ -827,6 +827,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_silu_back_f32;
         }
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_silu_back_f32_f16;   // ggmlR: F16 x
+        }
         return nullptr;
     case GGML_OP_GELU_BACK:
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -855,11 +858,17 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_rms_norm_back_f32;
         }
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_rms_norm_back_f32_f16;   // ggmlR: F16 x
+        }
         return nullptr;
     // DIVERGENCE from upstream: LayerNorm backward, see ggml_norm_back().
     case GGML_OP_NORM_BACK:
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_norm_back_f32;
+        }
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_norm_back_f32_f16;   // ggmlR: F16 x
         }
         return nullptr;
     case GGML_OP_L2_NORM:
@@ -985,6 +994,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_POOL_2D_BACK:  // ggmlR: pool2d_back.comp
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_pool2d_back_f32;
+        }
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_pool2d_back_f32_f16;   // ggmlR: F16 af
         }
         return nullptr;
     case GGML_OP_SOFT_MAX:
@@ -1121,6 +1133,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
             return ctx->device->pipeline_im2col_f32_f16;
         }
+        if (src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_im2col_f16_f32;   // ggmlR: f16 image
+        }
         return nullptr;
     case GGML_OP_IM2COL_3D:
         if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -1252,6 +1267,18 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_OUT_PROD:
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 &&
+            dst->type == GGML_TYPE_F32) {
+            // ggmlR: F16 src1 (f16 graph backward). Same N1 switch as below.
+            static const bool n1_on_f16 = [] {
+                const char * e = getenv("GGMLR_VK_OUT_PROD_N1");
+                return !(e && e[0] == '0');
+            }();
+            if (n1_on_f16 && dst->ne[1] == 1) {
+                return ctx->device->pipeline_out_prod_n1_f32_f16;
+            }
+            return ctx->device->pipeline_out_prod_f32_f16;
+        }
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32) {
             // One dst column (bias gradient, matrix-vector): the K-split
@@ -1274,6 +1301,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_out_prod_rowsum_f32;
         }
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 &&
+            dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_out_prod_rowsum_f32_f16;
+        }
         return nullptr;
     case GGML_OP_GET_ROWS_BACK:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -1288,6 +1319,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_FLASH_ATTN_BACK:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_flash_attn_back_f32;
+        }
+        // ggmlR: F16 q/k/v (k, v the same type as q -- supports_op), F32 out
+        if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_flash_attn_back_f32_f16;
         }
         return nullptr;
     case GGML_OP_CROSS_ENTROPY_LOSS:

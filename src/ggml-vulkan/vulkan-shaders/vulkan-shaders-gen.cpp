@@ -874,6 +874,9 @@ void process_shaders() {
     string_to_spv("rms_norm_mul_rope_f32_f16", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"ROPE_D_TYPE", "float16_t"}, {"RMS_NORM_ROPE_FUSION", "1"}}));
     string_to_spv("rms_norm_back_f32", "rms_norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("norm_back_f32", "norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    // ggmlR: F16 x (the f16 forward snapshot), F32 g and dst -- f16 graph backward
+    string_to_spv("rms_norm_back_f32_f16", "rms_norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
+    string_to_spv("norm_back_f32_f16", "norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
     string_to_spv("l2_norm_f32", "l2_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 
     string_to_spv("cpy_32", "copy.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
@@ -1081,6 +1084,7 @@ void process_shaders() {
     string_to_spv("geglu_quick_f32","geglu_quick.comp", {{"A_TYPE", "float"},       {"D_TYPE", "float"}});
 
     string_to_spv("silu_back_f32",  "silu_back.comp",   {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
+    string_to_spv("silu_back_f32_f16", "silu_back.comp",  {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}});   // ggmlR: F16 x
     string_to_spv("gelu_back_f32",  "gelu_back.comp",   {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
 
     string_to_spv("diag_mask_inf_f32", "diag_mask_inf.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
@@ -1091,6 +1095,7 @@ void process_shaders() {
     string_to_spv("get_rel_pos_f16",    "rel_pos.comp",       {{"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
     string_to_spv("add_rel_pos_f32",    "rel_pos.comp",       {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"ADD_REL_POS", "1"}});
     string_to_spv("pool2d_back_f32",    "pool2d_back.comp",   {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+    string_to_spv("pool2d_back_f32_f16", "pool2d_back.comp",  {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"AF_F16", "1"}});   // ggmlR: F16 af
 
     string_to_spv("soft_max_f32", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("soft_max_f32_f16", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
@@ -1183,12 +1188,22 @@ void process_shaders() {
             string_to_spv("im2col" + dim_str + "_f32_f16" + bda_str, "im2col" + dim_str + ".comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"D_SIZE", "2"}, {"BDA", bda_def}}));
         }
     }
+    // ggmlR: F16 image -> F32 columns (2-D only): the f16 graph backward's conv2d dW
+    // takes im2col of the f16 forward snapshot.
+    for (bool bda : {false, true}) {
+        string_to_spv(std::string("im2col_f16_f32") + (bda ? "_bda" : ""), "im2col.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"D_TYPE", "float"}, {"D_SIZE", "4"}, {"BDA", bda ? "1" : "0"}}));
+    }
 
     // ggmlR: OUT_PROD, the op both mul_mat gradients are built from (our tiled out_prod.comp).
     string_to_spv("out_prod_f32", "out_prod.comp", {{"A_TYPE", "float"}});
     string_to_spv("out_prod_n1_f32", "out_prod.comp", {{"A_TYPE", "float"}, {"OUT_PROD_N1", "1"}});
     // ggmlR: OUT_PROD_ROWSUM, the tiled kernel plus the row sums of src0 (bias gradient).
     string_to_spv("out_prod_rowsum_f32", "out_prod.comp", {{"A_TYPE", "float"}, {"OUT_PROD_ROWSUM", "1"}});
+    // ggmlR: the same three with an F16 src1 (f16 forward snapshot), F32 src0/dst --
+    // the f16 graph backward's dW, accumulated in f32.
+    string_to_spv("out_prod_f32_f16", "out_prod.comp", {{"A_TYPE", "float"}, {"SRC1_F16", "1"}});
+    string_to_spv("out_prod_n1_f32_f16", "out_prod.comp", {{"A_TYPE", "float"}, {"OUT_PROD_N1", "1"}, {"SRC1_F16", "1"}});
+    string_to_spv("out_prod_rowsum_f32_f16", "out_prod.comp", {{"A_TYPE", "float"}, {"OUT_PROD_ROWSUM", "1"}, {"SRC1_F16", "1"}});
 
     // ggmlR: GGML_OP_RAND, counter-based random numbers.
     string_to_spv("rand_f32", "rand.comp", {});
@@ -1315,6 +1330,8 @@ void process_shaders() {
     // ggmlR: backward of flash attention. Upstream has no such shader (and no
     // working op), so attention training fell back to the CPU once per block.
     string_to_spv("flash_attn_back_f32", "flash_attn_back.comp", {{"A_TYPE", "float"}});
+    // ggmlR: F16 q/k/v (f16 forward snapshots), F32 d and packed output
+    string_to_spv("flash_attn_back_f32_f16", "flash_attn_back.comp", {{"A_TYPE", "float"}, {"QKV_F16", "1"}});
     // ggmlR: backward of convolution. Without it a conv training graph ran its
     // backward on the CPU, which measured SLOWER than training on the CPU outright.
     string_to_spv("im2col_back_f32", "im2col_back.comp", {{"A_TYPE", "float"}});

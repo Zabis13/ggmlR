@@ -32,6 +32,20 @@
 
 #extension GL_EXT_control_flow_attributes : require
 
+// src1 type. SRC1_F16 (out_prod_*_f32_f16): src1 is F16 -- the forward
+// snapshot of an f16 compute dtype -- read as float, so the reduction and dst
+// stay F32 (dW accumulated in f32). src0 (the incoming gradient) and dst are
+// always F32. Strides arrive in bytes and are divided by the element size.
+#ifdef SRC1_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SRC1_T  float16_t
+#define SRC1_SZ 2u
+#else
+#define SRC1_T  float
+#define SRC1_SZ 4u
+#endif
+
 #define TM 32          // dst rows (i0) per workgroup
 #define TN 32          // dst columns (i1) per workgroup
 #define TK 32          // reduction step
@@ -40,7 +54,7 @@
 layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer Src0 { float src0[]; };
-layout(binding = 1) readonly buffer Src1 { float src1[]; };
+layout(binding = 1) readonly buffer Src1 { SRC1_T src1[]; };
 layout(binding = 2) writeonly buffer Dst { float dst[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -89,14 +103,14 @@ void main() {
     const uint i02 = i2 / dps2;
     const uint i03 = i3 / dps3;
     const uint s0_base = (i02 * nb02 + i03 * nb03) / 4u;
-    const uint s1_base = (i2 * nb12 + i3 * nb13) / 4u;   // i1 == 0
+    const uint s1_base = (i2 * nb12 + i3 * nb13) / SRC1_SZ;   // i1 == 0
     const uint s01 = nb01 / 4u;
-    const uint s11 = nb11 / 4u;
+    const uint s11 = nb11 / SRC1_SZ;
 
     float acc = 0.0;
     if (i0 < ne0) {
         for (uint k = l; k < ne01; k += N1_KL) {
-            acc += src0[s0_base + i0 + k * s01] * src1[s1_base + k * s11];
+            acc += src0[s0_base + i0 + k * s01] * float(src1[s1_base + k * s11]);
         }
     }
     part[l][r] = acc;
@@ -147,10 +161,10 @@ void main() {
     const uint i03 = i3 / dps3;
 
     const uint s0_base = (i02 * nb02 + i03 * nb03) / 4u;
-    const uint s1_base = (i2 * nb12 + i3 * nb13) / 4u;
+    const uint s1_base = (i2 * nb12 + i3 * nb13) / SRC1_SZ;
     const uint s01 = nb01 / 4u;                   // src0: k stride, elements
-    const uint s10 = nb10 / 4u;                   // src1: i1 stride
-    const uint s11 = nb11 / 4u;                   // src1: k stride
+    const uint s10 = nb10 / SRC1_SZ;              // src1: i1 stride
+    const uint s11 = nb11 / SRC1_SZ;              // src1: k stride
     const bool b_k_contig = (s11 == 1u);          // transposed src1
 
     float acc[2][2] = { { 0.0, 0.0 }, { 0.0, 0.0 } };
@@ -176,7 +190,7 @@ void main() {
             else            { bk = idx / TN; bj = idx % TN; }
             const uint gj  = tile1 + bj;
             const uint gk1 = k0 + bk;
-            sb[bk][bj] = (gj < ne1 && gk1 < ne01) ? src1[s1_base + gj * s10 + gk1 * s11] : 0.0;
+            sb[bk][bj] = (gj < ne1 && gk1 < ne01) ? float(src1[s1_base + gj * s10 + gk1 * s11]) : 0.0;
         }
         barrier();
 

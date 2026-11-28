@@ -1558,7 +1558,9 @@ struct ggml_tensor * ggml_out_prod_rowsum(
         struct ggml_tensor  * b) {
     GGML_ASSERT(ggml_can_out_prod(a, b));
     GGML_ASSERT(!ggml_is_transposed(a));
-    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32);
+    // b may be F16 (the f16 graph backward's forward snapshot): the Vulkan
+    // kernel reads it as float. The CPU kernel takes F32 only and asserts.
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16));
 
     const int64_t ne[4] = { a->ne[0], b->ne[0] + 1, b->ne[2], b->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
@@ -4079,11 +4081,14 @@ struct ggml_tensor * ggml_flash_attn_back(
         GGML_ASSERT(B % mask->ne[3] == 0);
     }
 
-    // The kernel reads q/k/v/d as f32 directly; quantised or f16 sources would
+    // The CPU kernel reads q/k/v/d as f32 directly; quantised sources would
     // need per-type vec_dot plumbing that the backward pass does not have.
-    GGML_ASSERT(q->type == GGML_TYPE_F32);
-    GGML_ASSERT(k->type == GGML_TYPE_F32);
-    GGML_ASSERT(v->type == GGML_TYPE_F32);
+    // ggmlR: q/k/v may all be F16 -- the f16 graph backward's forward
+    // snapshots -- for the Vulkan kernel (flash_attn_back_f32_f16), which reads
+    // them as float. The CPU kernel takes F32 only and aborts on F16.
+    GGML_ASSERT(q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_F16);
+    GGML_ASSERT(k->type == q->type);
+    GGML_ASSERT(v->type == q->type);
     GGML_ASSERT(d->type == GGML_TYPE_F32);
 
     // store gradients of q, k and v as continuous tensors concatenated in result

@@ -472,19 +472,16 @@ ag_flash_attention <- function(q, k, v, n_heads, scale = NULL,
 
 # Is the resident path available? The closure path stays for the CPU backend
 # and for a tape that is not running on a device at all.
-#
-# ⚠️ F32 ONLY, and this is a hard gate rather than a preference.
-# ggml_flash_attn_back asserts q, k, v and d are all GGML_TYPE_F32
-# (src/ggml-ops-builders.c: "the kernel reads q/k/v/d as f32 directly").
-# ggml_flash_attn_ext has no such restriction, so an f16 tape would build a
-# perfectly good resident FORWARD and then abort R inside a GGML_ASSERT the
-# moment its backward was emitted -- an abort, not an R error, so there would be
-# nothing to catch and fall back from. Refusing here sends f16/bf16 down the
-# closure path, which computes the same gradients.
+# F32 or F16. ggml_flash_attn_back used to assert F32 q/k/v/d, so an f16 tape
+# built a good resident forward and then aborted R inside a GGML_ASSERT when
+# its backward was emitted; f16 was refused here. It now takes q/k/v all F16
+# (the Vulkan flash_attn_back_f32_f16 kernel; d stays F32), and the forward
+# casts q to F32 for flash_attn_ext (.ag_flash_build_fwd). bf16 is still sent
+# down the closure path.
 .ag_flash_resident_ok <- function() {
   identical(.ag_device_state$device, "gpu") &&
     !is.null(.ag_device_state$backend) &&
-    identical(.ag_compute_dtype(), "f32")
+    .ag_compute_dtype() %in% c("f32", "f16")
 }
 
 # [d_model, seq] tensor -> flash layout [d_head, seq, n_head].
@@ -568,7 +565,19 @@ ag_flash_attention <- function(q, k, v, n_heads, scale = NULL,
     uploads[[length(uploads) + 1L]] <- list(ptr = tm, val = as.numeric(mask_m))
   }
 
-  res <- .ag_flash_prec(ggml_flash_attn_ext(ctx, fq, fk, fv, tm, scale, 0, 0))
+  # flash_attn_back takes q, k and v of ONE type (F32, or F16 for
+  # flash_attn_back_f32_f16), and under an f16 compute dtype they arrive mixed
+  # -- ag_matmul yields F32 whatever its inputs, an uploaded tensor is F16. All
+  # F16 stays F16; otherwise the F16 ones are cast to F32 (lossless). The tape
+  # keeps these.
+  tys <- c(ggml_tensor_type(fq), ggml_tensor_type(fk), ggml_tensor_type(fv))
+  common <- if (all(tys == GGML_TYPE_F16)) GGML_TYPE_F16 else GGML_TYPE_F32
+  to_common <- function(t) if (ggml_tensor_type(t) != common) ggml_cast(ctx, t, common) else t
+  fq <- to_common(fq); fk <- to_common(fk); fv <- to_common(fv)
+  # Vulkan flash attention takes q in F32 only (k and v may be F16): an F16 q
+  # is cast for the forward alone.
+  fq_att <- if (ggml_tensor_type(fq) != GGML_TYPE_F32) ggml_cast(ctx, fq, GGML_TYPE_F32) else fq
+  res <- .ag_flash_prec(ggml_flash_attn_ext(ctx, fq_att, fk, fv, tm, scale, 0, 0))
 
   # [d_v, n_head, n_q, B] -> [d_v, n_q, n_head, B] -> [d_model, B * seq_q].
   out <- .ag_flash_from_heads(ctx, .ag_flash_unswap(ctx, res),
@@ -679,7 +688,8 @@ ag_flash_attention <- function(q, k, v, n_heads, scale = NULL,
     .ag_graph_compute(.ag_device_state$backend, graph, "flash attention (deferred)")
     h <- .ag_handle(b$out, c(d_model, seq_q * batch), scope = "pass")
   }
-  out <- .ag_tensor_from_handle(h, dtype = .ag_device_state$dtype)
+  # flash_attn_ext yields F32 whatever the inputs: label it so
+  out <- .ag_tensor_from_handle(h, dtype = "f32")
   out$requires_grad <- needs_grad
 
   if (needs_grad) {

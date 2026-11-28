@@ -55,11 +55,13 @@ test_that("f16 on the GPU does not flush small gradients to zero", {
   withr::defer(ag_dtype(prev))
 
   g <- tiny_grad_case()
-  # The property holds BECAUSE of the path: the graph backward is f32-only and
-  # refuses an f16 tape by name, so the closures compute in double. Checking the
-  # path keeps a future change of path from silently changing what this tests
-  # (it used to pass through an error fallback nobody saw).
-  expect_match(ggmlR:::ag_backward_path(), "^closures \\(compute dtype f16")
+  # The path is now the graph backward, and the property still holds BECAUSE
+  # of how it runs f16: only the forward snapshots are f16; g, the constants
+  # and every gradient are F32 (the f16 kernels read f16 and accumulate in
+  # f32), and F32 holds 1e-14 easily. The tripwire stays: if gradients ever
+  # move into f16 storage, this fails and loss scaling is needed. Checking the
+  # path keeps a future change of path from silently changing what this tests.
+  expect_identical(ggmlR:::ag_backward_path(), "graph")
   expect_false(any(g == 0))
   # loose tolerance: the operands do round-trip through f16, so the value is
   # approximate -- the point is that it is not zero.

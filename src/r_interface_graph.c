@@ -3147,8 +3147,11 @@ SEXP R_ggml_out_prod_rowsum(SEXP ctx_ptr, SEXP a_ptr, SEXP b_ptr) {
     if (ctx == NULL || a == NULL || b == NULL) {
         error("Invalid pointer");
     }
-    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
-        error("ggml_out_prod_rowsum: a and b must be F32");
+    /* b may be F16 (the f16 graph backward's forward snapshot): the Vulkan
+     * kernel reads it as float. The CPU kernel takes F32 only. */
+    if (a->type != GGML_TYPE_F32 ||
+        (b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_F16)) {
+        error("ggml_out_prod_rowsum: a must be F32, b F32 or F16");
     }
     if (a->ne[1] != b->ne[1] || b->ne[2] % a->ne[2] != 0 || b->ne[3] % a->ne[3] != 0) {
         error("ggml_out_prod_rowsum: a and b must share ne[1], and b's ne[2], ne[3] "

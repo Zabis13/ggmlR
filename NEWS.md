@@ -1,5 +1,7 @@
 # ggmlR 0.9.1
 
+* `ag_from_nn()` turns a sequential `nn_*` model into `ag_*` modules, so `nn_*` and `ag_*` layers can be combined in one model.
+* `ag_dtype("f16")` training now runs the backward as one graph on the GPU (gradients in f32), as fast as f32 instead of 2–28× slower.
 * ONNX `MaxPool` / `AveragePool`: `ceil_mode` now follows ONNX (extra padding only at the end, only when needed), asymmetric `pads` are exact, and `AveragePool` honours `count_include_pad`. Fixes U²-Net / RMBG-1.4.
 * `onnx_load()` now fails with the reason when a model output cannot be built, instead of returning garbage at run time.
 

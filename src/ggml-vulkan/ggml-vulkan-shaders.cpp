@@ -1667,8 +1667,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_back_f32, "rms_norm_back_f32", rms_norm_back_f32_len, rms_norm_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_back_f32_f16, "rms_norm_back_f32_f16", rms_norm_back_f32_f16_len, rms_norm_back_f32_f16_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
     // DIVERGENCE from upstream: LayerNorm backward, see ggml_norm_back().
     ggml_vk_create_pipeline(device, device->pipeline_norm_back_f32, "norm_back_f32", norm_back_f32_len, norm_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_norm_back_f32_f16, "norm_back_f32_f16", norm_back_f32_f16_len, norm_back_f32_f16_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_l2_norm_f32, "l2_norm_f32", l2_norm_f32_len, l2_norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_cpy_32, "cpy_32", cpy_32_len, cpy_32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -1992,6 +1994,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_leaky_relu[0], "leaky_relu_f32", leaky_relu_f32_len, leaky_relu_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_leaky_relu[1], "leaky_relu_f16", leaky_relu_f16_len, leaky_relu_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32_f16, "silu_back_f32_f16", silu_back_f32_f16_len, silu_back_f32_f16_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_gelu_back_f32, "gelu_back_f32", gelu_back_f32_len, gelu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_diag_mask_inf_f32, "diag_mask_inf_f32", diag_mask_inf_f32_len, diag_mask_inf_f32_data, "main", 2, sizeof(vk_op_diag_mask_push_constants), {1, 512, 1}, {}, 1, true);
@@ -2002,6 +2005,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rel_pos_f16, "get_rel_pos_f16", get_rel_pos_f16_len, get_rel_pos_f16_data, "main", 2, sizeof(vk_op_rel_pos_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_add_rel_pos_f32, "add_rel_pos_f32", add_rel_pos_f32_len, add_rel_pos_f32_data, "main", 4, sizeof(vk_op_rel_pos_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_pool2d_back_f32, "pool2d_back_f32", pool2d_back_f32_len, pool2d_back_f32_data, "main", 3, sizeof(vk_op_pool2d_back_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_pool2d_back_f32_f16, "pool2d_back_f32_f16", pool2d_back_f32_f16_len, pool2d_back_f32_f16_data, "main", 3, sizeof(vk_op_pool2d_back_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32,        "soft_max_f32",        soft_max_f32_len,     soft_max_f32_data,     "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_wg128,  "soft_max_f32_wg128",  soft_max_f32_len,     soft_max_f32_data,     "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128 }, 1);
@@ -2109,7 +2113,8 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_im2col_f32, "im2col_f32", im2col_f32 ## bda ## _len, im2col_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
     ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32, "im2col_3d_f32", im2col_3d_f32 ## bda ## _len, im2col_3d_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);      \
     ggml_vk_create_pipeline(device, device->pipeline_im2col_f32_f16, "im2col_f32_f16", im2col_f32_f16 ## bda ## _len, im2col_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
-    ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32_f16, "im2col_3d_f32_f16", im2col_3d_f32_f16 ## bda ## _len, im2col_3d_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32_f16, "im2col_3d_f32_f16", im2col_3d_f32_f16 ## bda ## _len, im2col_3d_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);   \
+    ggml_vk_create_pipeline(device, device->pipeline_im2col_f16_f32, "im2col_f16_f32", im2col_f16_f32 ## bda ## _len, im2col_f16_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);
     if (device->shader_int64 && device->buffer_device_address) {
         IM2COL(_bda)
     } else {
@@ -2270,6 +2275,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // OUT_PROD_ROWSUM: the tiled kernel's tile; the grid covers the product
     // columns only, the row-sum column is written by the y == 0 workgroups.
     ggml_vk_create_pipeline(device, device->pipeline_out_prod_rowsum_f32, "out_prod_rowsum_f32", out_prod_rowsum_f32_len, out_prod_rowsum_f32_data, "main", 3, sizeof(vk_op_out_prod_push_constants), {32, 32, 1}, {}, 1);
+    // F16 src1 variants: same kernels, same tiles.
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_f32_f16, "out_prod_f32_f16", out_prod_f32_f16_len, out_prod_f32_f16_data, "main", 3, sizeof(vk_op_out_prod_push_constants), {32, 32, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_n1_f32_f16, "out_prod_n1_f32_f16", out_prod_n1_f32_f16_len, out_prod_n1_f32_f16_data, "main", 3, sizeof(vk_op_out_prod_push_constants), {32, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_rowsum_f32_f16, "out_prod_rowsum_f32_f16", out_prod_rowsum_f32_f16_len, out_prod_rowsum_f32_f16_data, "main", 3, sizeof(vk_op_out_prod_push_constants), {32, 32, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32, "cross_entropy_loss_back_f32", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32_wg512, "cross_entropy_loss_back_f32_wg512", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
@@ -2301,6 +2310,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // supports_op refuses anything longer rather than overrunning it.
     if (device->atomic_float_add) {
         ggml_vk_create_pipeline(device, device->pipeline_flash_attn_back_f32, "flash_attn_back_f32", flash_attn_back_f32_len, flash_attn_back_f32_data, "main", 6, sizeof(vk_op_flash_attn_back_push_constants), {128, 1, 1}, {128, 1024}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_flash_attn_back_f32_f16, "flash_attn_back_f32_f16", flash_attn_back_f32_f16_len, flash_attn_back_f32_f16_data, "main", 6, sizeof(vk_op_flash_attn_back_push_constants), {128, 1, 1}, {128, 1024}, 1);
         // Stage-truncated copies for profiling (GGMLR_FAB_PROFILE). Same SPIR-V,
         // different PROFILE_STAGE specialisation constant.
         for (uint32_t st = 1; st <= 4; st++) {

@@ -958,19 +958,50 @@ Same model on an **8× Tesla V100-32GB** host (2× Xeon E5-2698 v4, 256 GB RAM),
 | Activations | `ag_relu`, `ag_sigmoid`, `ag_tanh`, `ag_softmax`, `ag_softplus`, `ag_silu` |
 | Reductions | `ag_sum`, `ag_mean` (with `dim`, `keepdim`), `ag_logsumexp` |
 | Math | `ag_log`, `ag_exp`, `ag_pow`, `ag_clamp`, `ag_sqrt`, `ag_abs`, `ag_sin`, `ag_cos`, `ag_minimum`, `ag_maximum`, `ag_where`, `ag_detach` |
-| Shape | `ag_reshape`, `ag_transpose`, `ag_slice_rows`, `ag_concat_rows` |
+| Shape | `ag_reshape`, `ag_transpose`, `ag_permute`, `ag_slice_rows`, `ag_concat_rows` |
+| Indexing | `ag_scatter_add` (columns added into a result by index — e.g. the C51 projection) |
+| Pooling | `ag_max_pool2d`, `ag_avg_pool2d` (images as `[C*H*W, batch]` columns, as `ag_conv2d`) |
 | Device buffers | `ag_buffer`, `ag_buffer_write`, `ag_buffer_read`, `ag_buffer_free`, `ag_get_rows`, `ag_buffer_copy_from` (see [Device buffers](#device-buffers)) |
 | Action selection | `ag_log_softmax`, `ag_argmax`, `ag_sample_categorical`, `ag_sample_normal`, `ag_gather`, `ag_rand` (see [Action selection on the device](#action-selection-on-the-device)) |
 | Attention | `ag_multihead_attention`, `ag_flash_attention` (all heads in one fused op) |
 | Loss | `ag_mse_loss`, `ag_cross_entropy_loss`, `ag_softmax_cross_entropy_loss`, `ag_huber_loss`, `ag_smooth_l1_loss` |
 | Layers | `ag_linear`, `ag_conv2d_layer`, `ag_conv_transpose2d_layer`, `ag_lstm`, `ag_gru` (and `ag_lstm_cell`, `ag_gru_cell`), `ag_batch_norm`, `ag_layer_norm`, `ag_rms_norm`, `ag_dropout`, `ag_embedding` |
-| Containers | `ag_sequential` |
+| Containers | `ag_sequential`, `ag_from_nn` (a Sequential `nn_*` model as `ag_*` modules — see below) |
 | Convolution | `ag_conv2d`, `ag_conv_transpose2d` (see [Reinforcement learning building blocks](#reinforcement-learning-building-blocks)) |
 | Optimizers | `optimizer_sgd`, `optimizer_adam`, `optimizer_adamw`, `optimizer_rmsprop` |
 | Reinforcement learning | `ag_gae`, `ag_discounted_returns`, `ag_nstep_targets`, `ag_entropy`, `ag_normal_log_prob`, `ag_normal_entropy`, `ag_soft_update`, `ag_hard_update`, `ag_replay_buffer`, `ag_per_sampler` (see [Reinforcement learning building blocks](#reinforcement-learning-building-blocks)) |
 | Schedulers | `lr_scheduler_step`, `lr_scheduler_cosine` (SGDR via `T_mult`), `lr_scheduler_onecycle`, `lr_scheduler_cyclic`, `lr_scheduler_warmup_cosine` |
 | Memory | `ag_checkpoint` (recompute a segment instead of storing its activations) |
 | Utilities | `clip_grad_norm`, `clip_grad_value`, `check_grad_anomaly`, `ag_gradcheck`, `dp_train` |
+
+### Mixing Sequential and `ag_*` layers
+
+The two APIs run on different engines, so a model that mixes their layers runs
+on one of them: `ag_from_nn()` turns a `ggml_model_sequential()` model into an
+`ag_sequential` of equivalent `ag_*` modules, copying the weights once the model
+has them (after the first `ggml_fit()` / `ggml_predict()`). The result combines
+with any `ag_*` module and trains with the `ag_*` optimizers, the graph backward
+and `ag_capture_step()`.
+
+```r
+m <- ggml_model_sequential() |>
+  ggml_layer_conv_2d(8L, kernel_size = 3L, activation = "relu", input_shape = c(28L, 28L, 1L)) |>
+  ggml_layer_max_pooling_2d(c(2L, 2L)) |>
+  ggml_layer_flatten() |>
+  ggml_layer_dense(64L, activation = "relu")
+m <- ggml_compile(m, optimizer = "adam", loss = "mse")
+m <- ggml_fit(m, x, y, epochs = 5)              # weights now exist
+
+net <- ag_sequential(ag_from_nn(m), ag_linear(64L, 10L))   # nn trunk + ag head
+```
+
+`ag_*` tensors are `[features, batch]`: pass `t(x)` where `ggml_fit()` takes
+`x`; an image is one column in ggml order (W fastest, then H, then C), i.e.
+`matrix(aperm(x, c(3, 2, 4, 1)), ncol = N)` for `x` given as `[N, H, W, C]`.
+Converted: dense, conv_2d, max / global pooling, flatten, reshape, batch /
+layer / RMS norm on feature vectors, dropout; anything else (conv_1d,
+embedding, lstm / gru, batch norm after a convolution, functional models) is an
+error naming the layer.
 
 ### Fused attention
 
@@ -1123,16 +1154,23 @@ ggmlR:::ag_backward_graph(FALSE)    # or: GGMLR_AG_BACKWARD_GRAPH=0 Rscript ...
 ggmlR:::ag_backward_path()          # "graph", "closures", or "closures (<why>)"
 ```
 
-The path is **GPU-only** and **all-or-nothing**: it emits `ag_matmul`,
-`ag_add` (both broadcasts), the three losses, `relu`/`sigmoid`/`tanh`,
-`ag_transpose`, `ag_softmax`, `ag_scale` and `ag_mul` — enough for dense
-stacks, classifiers, `ag_multihead_attention` (causal included) and
-`ag_dropout`. A tape holding any other operation — `ag_sub`, `ag_sum`,
-`ag_layer_norm`, `ag_embedding`, `ag_batch_norm` and the rest — runs the
-closure path in full rather than splitting the pass between the two.
-`ag_backward_path()` names the operation that caused the fallback. Gradients
-are identical either way; the test suite checks the graph path against the
-closures on every covered shape.
+The path is **GPU-only** and **all-or-nothing**. It covers the dense and
+elementwise ops, the losses, softmax / log-softmax, the norms (`ag_layer_norm`,
+`ag_rms_norm`, `ag_batch_norm`), shape ops, `ag_conv2d` /
+`ag_conv_transpose2d`, pooling, `ag_embedding`, `ag_scatter_add` and
+`ag_flash_attention`. A tape holding anything else — an `ag_function()`
+closure, say — runs the closure path in full rather than splitting the pass
+between the two, and `ag_backward_path()` names the operation that caused the
+fallback. Gradients are the same either way; the test suite checks the graph
+path against the closures on every covered shape.
+
+**f16.** Under `ag_dtype("f16")` the graph keeps the gradients, constants and
+accumulation in f32 and reads the f16 forward values with Vulkan kernels that
+take f16 and accumulate in f32 — so small gradients do not underflow and no loss
+scaling is needed. A training step then costs what it costs in f32; before, an
+f16 tape always ran the closures (RX 9070: 2.4× slower on a 512-wide MLP, 28× on
+a small CNN). `inst/scripts/measure_ag_f16_graph_backward.R` repeats the
+comparison.
 
 **It became the faster path once weights stopped moving.** Measured across five
 shapes it runs 1.2–2.7× the closures, with only the smallest (64×64, depth 2)

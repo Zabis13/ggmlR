@@ -1198,8 +1198,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_rope_f32_f32;
     vk_pipeline pipeline_rms_norm_mul_rope_f32_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
+    vk_pipeline pipeline_rms_norm_back_f32_f16;   // ggmlR: F16 x (f16 graph backward)
     // DIVERGENCE from upstream: LayerNorm backward, see ggml_norm_back().
     vk_pipeline pipeline_norm_back_f32;
+    vk_pipeline pipeline_norm_back_f32_f16;       // ggmlR: F16 x (f16 graph backward)
     vk_pipeline pipeline_l2_norm_f32;
 
     // [src/dst 0=fp32,1=fp16]
@@ -1262,6 +1264,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_leaky_relu[2];
     vk_pipeline pipeline_silu_back_f32;
+    vk_pipeline pipeline_silu_back_f32_f16;       // ggmlR: F16 x (f16 graph backward)
     vk_pipeline pipeline_gelu_back_f32;
     vk_pipeline pipeline_diag_mask_inf_f32;
     vk_pipeline pipeline_diag_mask_zero_f32;   // ggmlR
@@ -1270,6 +1273,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_get_rel_pos_f16;      // ggmlR
     vk_pipeline pipeline_add_rel_pos_f32;      // ggmlR
     vk_pipeline pipeline_pool2d_back_f32;      // ggmlR
+    vk_pipeline pipeline_pool2d_back_f32_f16;  // ggmlR: F16 af (f16 graph backward)
     vk_pipeline pipeline_soft_max_f32, pipeline_soft_max_f32_f16;
     vk_pipeline pipeline_soft_max_f32_wg128, pipeline_soft_max_f32_f16_wg128;
     vk_pipeline pipeline_soft_max_f32_wg512, pipeline_soft_max_f32_f16_wg512;
@@ -1306,6 +1310,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
+    vk_pipeline pipeline_im2col_f16_f32;   // ggmlR: F16 image -> F32 columns
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
     vk_pipeline pipeline_timestep_embedding_f32;
     vk_pipeline pipeline_conv_transpose_1d_f32;
@@ -1337,8 +1342,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_out_prod_f32;   // ggmlR: backward of mul_mat
     vk_pipeline pipeline_out_prod_n1_f32;   // ggmlR: out_prod with ne1 == 1 (bias gradient)
     vk_pipeline pipeline_out_prod_rowsum_f32;   // ggmlR: GGML_OP_OUT_PROD_ROWSUM
+    // ggmlR: the three above with an F16 src1 (f16 graph backward), F32 src0/dst
+    vk_pipeline pipeline_out_prod_f32_f16, pipeline_out_prod_n1_f32_f16,
+                pipeline_out_prod_rowsum_f32_f16;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_flash_attn_back_f32;   // ggmlR: backward of flash attention
+    vk_pipeline pipeline_flash_attn_back_f32_f16;   // ggmlR: same with F16 q/k/v
     vk_pipeline pipeline_im2col_back_f32;   // ggmlR: backward of convolution
     vk_pipeline pipeline_get_rows_back_f32;   // ggmlR: backward of embedding lookup
     // ggmlR: stage-truncated copies of the same shader, for profiling only.

@@ -15,6 +15,15 @@
 
 #include "types.glsl"
 
+// af type. AF_F16 (pool2d_back_f32_f16): af is the f16 forward snapshot of the
+// f16 graph backward, read as float; grad and dst stay F32. (types.glsl
+// enables GL_EXT_shader_16bit_storage.)
+#ifdef AF_F16
+#define AF_T float16_t
+#else
+#define AF_T float
+#endif
+
 layout (push_constant) uniform parameter
 {
     uint ne;        // dst elements
@@ -37,7 +46,7 @@ layout (push_constant) uniform parameter
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly  buffer A {float data_g[];};   // grad of output
-layout (binding = 1) readonly  buffer B {float data_f[];};   // forward input
+layout (binding = 1) readonly  buffer B {AF_T data_f[];};    // forward input
 layout (binding = 2) writeonly buffer D {float data_d[];};
 
 #define FLT_MAX_ 3.402823466e+38
@@ -87,7 +96,7 @@ void main() {
                         if (xx < 0 || xx >= int(p.IW)) {
                             continue;
                         }
-                        const float val = data_f[fbase + uint(yy) * p.IW + uint(xx)];
+                        const float val = float(data_f[fbase + uint(yy) * p.IW + uint(xx)]);
                         if (val <= maxval) {
                             continue;
                         }

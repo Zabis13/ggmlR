@@ -159,16 +159,43 @@ test_that("f16 computes an attention gradient instead of aborting R", {
   # Two things are checked here, and the first one is the whole point:
   #   1. this returns at all
   #   2. the numbers are finite and non-zero
-  # The resident path declines f16 up front (.ag_flash_resident_ok) and the
-  # closure path now forces F32 for the backward, so both routes survive.
+  # Since the f16 graph backward, f16 takes the resident path: the forward
+  # casts q to F32 for flash_attn_ext, and the graph's flash_attn_back reads
+  # the f16 q/k/v (flash_attn_back_f32_f16). So the path is now the graph.
   q <- mk(); k <- mk(); v <- mk()
   res <- expect_no_error(run_tape(q, k, v, H, graph = TRUE))
 
-  expect_true(startsWith(res$path, "closures"))
+  expect_identical(res$path, "graph")
   expect_true(all(is.finite(res$q)))
   expect_true(all(is.finite(res$k)))
   expect_true(all(is.finite(res$v)))
   expect_gt(max(abs(res$q)), 0)
   expect_gt(max(abs(res$k)), 0)
   expect_gt(max(abs(res$v)), 0)
+})
+
+test_that("an f16 attention tape with an op the graph cannot emit falls back by name", {
+  skip_if_not(ggml_vulkan_available(), "Vulkan not available")
+  skip_if_not(ggml_vulkan_device_count() > 0, "No Vulkan devices")
+  local_cpu_device()
+  ag_device("gpu"); ag_dtype("f16")
+  withr::defer(ag_dtype("f32"))
+  old <- ggmlR:::ag_backward_graph(TRUE)
+  withr::defer(ggmlR:::ag_backward_graph(old))
+
+  # A user closure (ag_function) after attention: no op record, so the whole
+  # tape goes to the closures -- and says why -- while the gradients through
+  # attention are still computed.
+  sq <- ag_function(
+    forward  = function(ctx, x) { ctx$save_for_backward(x = x); x^2 },
+    backward = function(ctx, grad_output) list(x = 2 * grad_output * ctx$saved$x))
+  qq <- ag_param(mk()); kk <- ag_param(mk()); vv <- ag_param(mk())
+  with_grad_tape({
+    loss <- ag_sum(sq(ag_flash_attention(qq, kk, vv, n_heads = H)))
+  })
+  backward(loss)
+  expect_match(bwd_path(), "^closures \\(tape node has no op record\\)")
+  g <- ggmlR:::.ag_as_matrix(qq$grad)
+  expect_true(all(is.finite(g)))
+  expect_gt(max(abs(g)), 0)
 })

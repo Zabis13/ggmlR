@@ -4530,13 +4530,23 @@ static bool ggml_backend_vk_device_supports_op_impl(ggml_backend_dev_t dev, cons
         case GGML_OP_ADD_ID:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32 &&
                    op->type == GGML_TYPE_F32;
-        case GGML_OP_SILU_BACK:
         // DIVERGENCE from upstream: GELU backward, see ggml_gelu_back().
         case GGML_OP_GELU_BACK:
+            // ggmlR: src1 (x) checked too -- only F32 has a pipeline; before, an
+            // F16 x passed here and found no pipeline.
+            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32;
+        case GGML_OP_SILU_BACK:
         case GGML_OP_RMS_NORM_BACK:
         // DIVERGENCE from upstream: LayerNorm backward, see ggml_norm_back().
         case GGML_OP_NORM_BACK:
-            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+            // ggmlR: x (src1) F32, or F16 -- the f16 graph backward's forward
+            // snapshot, read as float by the *_f32_f16 pipelines (g and dst F32).
+            // The shaders index x linearly, so an F16 x must be contiguous.
+            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   (op->src[1]->type == GGML_TYPE_F32 ||
+                    (op->src[1]->type == GGML_TYPE_F16 && ggml_is_contiguous(op->src[1])));
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_SIN:
@@ -4608,7 +4618,10 @@ static bool ggml_backend_vk_device_supports_op_impl(ggml_backend_dev_t dev, cons
         case GGML_OP_RAND:      // ggmlR
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SCALE:
-            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+            // ggmlR: F16 too -- pipeline_scale[1] (scale.comp computes in f32,
+            // stores f16) existed; selection needs dst of the same type.
+            return ggml_is_contiguous(op->src[0]) && op->type == op->src[0]->type &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
         case GGML_OP_PAD:
         case GGML_OP_PAD_REFLECT_1D:
             // ggmlR DIVERGENCE (5D): pad_reflect_1d.comp indexes only ne0..ne3.
@@ -4658,7 +4671,10 @@ static bool ggml_backend_vk_device_supports_op_impl(ggml_backend_dev_t dev, cons
                 const ggml_tensor * g = op->src[0];
                 const ggml_tensor * f = op->src[1];
                 return ggml_is_contiguous(g) && ggml_is_contiguous(f) && ggml_is_contiguous(op) &&
-                       g->type == GGML_TYPE_F32 && f->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       // ggmlR: af may be F16 (f16 graph backward snapshot),
+                       // read as float by pool2d_back_f32_f16
+                       g->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       (f->type == GGML_TYPE_F32 || f->type == GGML_TYPE_F16) &&
                        ggml_are_same_shape(f, op) &&
                        (o[0] == GGML_OP_POOL_MAX || o[0] == GGML_OP_POOL_AVG) &&
                        o[1] > 0 && o[2] > 0 && o[3] > 0 && o[4] > 0 &&
@@ -4674,7 +4690,11 @@ static bool ggml_backend_vk_device_supports_op_impl(ggml_backend_dev_t dev, cons
         case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
-            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
+            // ggmlR: F16 too -- pipeline_sum_rows[1] (sum_rows.comp accumulates in
+            // f32, stores f16) existed; selection needs dst of the same type, so
+            // MEAN of F16 (dst always F32) stays refused.
+            return ggml_is_contiguous_rows(op->src[0]) && op->type == op->src[0]->type &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
         case GGML_OP_CUMSUM:
             {
                 ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
@@ -4759,9 +4779,12 @@ static bool ggml_backend_vk_device_supports_op_impl(ggml_backend_dev_t dev, cons
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_I32
                 && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_IM2COL:
+            // ggmlR: also an F16 image into F32 columns (pipeline_im2col_f16_f32),
+            // the f16 graph backward's conv2d dW.
             return ggml_is_contiguous(op->src[1])
-                && op->src[1]->type == GGML_TYPE_F32
-                && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+                && ((op->src[1]->type == GGML_TYPE_F32 &&
+                     (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16)) ||
+                    (op->src[1]->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32));
         case GGML_OP_IM2COL_3D:
             return op->src[1]->type == GGML_TYPE_F32
                 && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
@@ -4974,9 +4997,13 @@ static bool ggml_backend_vk_device_supports_op_impl(ggml_backend_dev_t dev, cons
             // the CPU kernel asserts. A transposed src1 IS supported (the
             // second mul_mat gradient needs it), so nb10 is deliberately not
             // constrained here.
+            // src1 may also be F16 (the f16 graph backward's forward snapshot):
+            // out_prod.comp's SRC1_F16 variants read it as float, so dst and the
+            // reduction stay F32.
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_F32 &&
+                   (op->src[1]->type == GGML_TYPE_F32 ||
+                    op->src[1]->type == GGML_TYPE_F16) &&
                    op->src[0]->nb[0] == sizeof(float) &&
                    op->nb[0] == sizeof(float);
         case GGML_OP_GET_ROWS_BACK:
@@ -5029,10 +5056,14 @@ static bool ggml_backend_vk_device_supports_op_impl(ggml_backend_dev_t dev, cons
 
                 // f32 only, and contiguous: the shader indexes with element
                 // strides and assumes rows are packed.
+                // ggmlR: q, k, v may instead all be F16 (the f16 graph backward's
+                // forward snapshots, flash_attn_back_f32_f16); d and the packed
+                // output stay F32.
+                const ggml_type qkv = op->src[0]->type;
                 if (op->type != GGML_TYPE_F32 ||
-                    op->src[0]->type != GGML_TYPE_F32 ||
-                    op->src[1]->type != GGML_TYPE_F32 ||
-                    op->src[2]->type != GGML_TYPE_F32 ||
+                    (qkv != GGML_TYPE_F32 && qkv != GGML_TYPE_F16) ||
+                    op->src[1]->type != qkv ||
+                    op->src[2]->type != qkv ||
                     op->src[4] == nullptr || op->src[4]->type != GGML_TYPE_F32) {
                     return false;
                 }

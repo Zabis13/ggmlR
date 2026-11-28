@@ -2794,12 +2794,13 @@ ggml_out_prod <- function(ctx, a, b) {
 #' \code{[m, n + 1]}: columns \code{1..n} are \code{out_prod(a, b)}, column
 #' \code{n + 1} is \code{rowSums} of \code{a} in R terms. With \code{a} the
 #' output gradient of a dense layer and \code{b} its input, these are the
-#' weight and the bias gradients in one pass. F32 only; dimensions 3 and 4
+#' weight and the bias gradients in one pass. F32 (b also F16, see below); dimensions 3 and 4
 #' broadcast as in \code{\link{ggml_out_prod}}.
 #'
 #' @param ctx GGML context
 #' @param a Tensor \code{[m, k, ...]}, F32, not transposed
-#' @param b Tensor \code{[n, k, ...]}, F32
+#' @param b Tensor \code{[n, k, ...]}, F32, or F16 on the Vulkan backend (read as
+#'   float; the CPU kernel takes F32 only)
 #' @return Tensor \code{[m, n + 1, ...]}
 #' @seealso \code{\link{ggml_out_prod}}
 #' @export

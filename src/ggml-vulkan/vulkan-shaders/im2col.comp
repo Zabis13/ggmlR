@@ -92,9 +92,12 @@ void im2col(const uint ow, const uint z_idx) {
             const int iiw = base_iw + int(kx * p.d0);
             const int iih = base_ih + int(ky * p.d1);
 
-            A_TYPE val = A_TYPE(0);
+            // ggmlR: a float local, not A_TYPE: with an F16 image (im2col_f16_f32)
+            // only 16-bit STORAGE is enabled, which allows float16_t in buffers and
+            // conversions on load / store, but not float16_t locals or A_TYPE(0).
+            float val = 0.0;
             if (uint(iih) < p.IH && uint(iiw) < p.IW) {
-                val = data_a[ic_offset + uint(iih) * p.IW + uint(iiw)];
+                val = float(data_a[ic_offset + uint(iih) * p.IW + uint(iiw)]);
             }
 
 #if BDA

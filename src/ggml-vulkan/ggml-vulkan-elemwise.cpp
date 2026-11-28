@@ -1375,7 +1375,8 @@ static void ggml_vk_flash_attn_back(ggml_backend_vk_context * ctx, vk_context& s
     // truncated ones produce WRONG gradients by design -- timing only.
     {
         const char * prof = getenv("GGMLR_FAB_PROFILE");
-        if (prof != nullptr && prof[0] >= '1' && prof[0] <= '4') {
+        // (the truncated copies are of the F32 shader only)
+        if (prof != nullptr && prof[0] >= '1' && prof[0] <= '4' && q->type == GGML_TYPE_F32) {
             pipeline = ctx->device->pipeline_flash_attn_back_f32_prof[prof[0] - '0'];
         }
     }
@@ -1383,15 +1384,19 @@ static void ggml_vk_flash_attn_back(ggml_backend_vk_context * ctx, vk_context& s
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    // Strides as element counts: the shader indexes float arrays directly.
+    // Strides as element counts: the shader indexes its arrays directly. q/k/v
+    // may be F16 (ggmlR, f16 graph backward): divide by their element size, so
+    // the counts -- and the dk/dv offsets the shader derives from k/v strides --
+    // are the same as for F32.
+    const uint32_t qs = (uint32_t) ggml_type_size(q->type);
     const uint32_t fs = sizeof(float);
 
     const vk_op_flash_attn_back_push_constants pc = {
         DK, DV, N, M, H, B,
         H / (uint32_t) k->ne[2], B / (uint32_t) k->ne[3],
-        (uint32_t)(q->nb[1]/fs), (uint32_t)(q->nb[2]/fs), (uint32_t)(q->nb[3]/fs),
-        (uint32_t)(k->nb[1]/fs), (uint32_t)(k->nb[2]/fs), (uint32_t)(k->nb[3]/fs),
-        (uint32_t)(v->nb[1]/fs), (uint32_t)(v->nb[2]/fs), (uint32_t)(v->nb[3]/fs),
+        (uint32_t)(q->nb[1]/qs), (uint32_t)(q->nb[2]/qs), (uint32_t)(q->nb[3]/qs),
+        (uint32_t)(k->nb[1]/qs), (uint32_t)(k->nb[2]/qs), (uint32_t)(k->nb[3]/qs),
+        (uint32_t)(v->nb[1]/qs), (uint32_t)(v->nb[2]/qs), (uint32_t)(v->nb[3]/qs),
         (uint32_t)(d->nb[1]/fs), (uint32_t)(d->nb[2]/fs), (uint32_t)(d->nb[3]/fs),
         mask ? (uint32_t)(mask->nb[1]/sizeof(ggml_fp16_t)) : 0u,
         mask ? (uint32_t)(mask->nb[2]/sizeof(ggml_fp16_t)) : 0u,
@@ -2879,8 +2884,9 @@ static void ggml_vk_im2col(ggml_backend_vk_context * ctx, vk_context& subctx, co
     const uint32_t OH = is_2D ? dst->ne[2] : 1;
     const uint32_t OW =         dst->ne[1];
 
-    const uint32_t offset_delta = src1->nb[is_2D ? 2 : 1] / 4; // nb is byte offset, src is type float32
-    const uint32_t batch_offset = src1->nb[is_2D ? 3 : 2] / 4; // nb is byte offset, src is type float32
+    // nb is a byte offset; elements of the image type (F32, or F16 -- ggmlR)
+    const uint32_t offset_delta = src1->nb[is_2D ? 2 : 1] / ggml_type_size(src1->type);
+    const uint32_t batch_offset = src1->nb[is_2D ? 3 : 2] / ggml_type_size(src1->type);
 
     const uint32_t batch = src1->ne[is_2D ? 3 : 2];
 

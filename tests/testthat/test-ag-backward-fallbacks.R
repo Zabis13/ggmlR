@@ -16,14 +16,22 @@ small_tape <- function() {
   list(W = W, x = x, loss = loss)
 }
 
-test_that("an f16 tape is refused by name and the refusal is counted", {
+test_that("an f16 tape with an op outside the f16 whitelist is refused by name, counted", {
   skip_if_no_gpu_fb()
   ag_device("gpu"); on.exit(ag_device("cpu"), add = TRUE)
   prev <- ag_dtype("f16"); on.exit(ag_dtype(prev), add = TRUE)
+  # f16 tapes run as a graph now; the refusal left is per op, so drop matmul
+  # from the f16 whitelist to provoke it.
+  ns <- asNamespace("ggmlR")
+  old_wl <- get(".AG_BWD_GRAPH_OPS_F16", envir = ns)
+  unlockBinding(".AG_BWD_GRAPH_OPS_F16", ns)
+  assign(".AG_BWD_GRAPH_OPS_F16", setdiff(old_wl, "matmul"), envir = ns)
+  on.exit({ assign(".AG_BWD_GRAPH_OPS_F16", old_wl, envir = ns)
+            lockBinding(".AG_BWD_GRAPH_OPS_F16", ns) }, add = TRUE)
   fallbacks(reset = TRUE)
   tp <- small_tape()
   backward(tp$loss)
-  reason <- "closures (compute dtype f16: the graph backward runs in f32 only)"
+  reason <- "closures (compute dtype f16: op matmul has no f16 rule)"
   expect_identical(ggmlR:::ag_backward_path(), reason)
   expect_identical(fallbacks()[[reason]], 1)
   expect_true(all(is.finite(ag_grad(tp$W))))
