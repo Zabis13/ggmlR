@@ -67,9 +67,14 @@ make_mlp_ggml <- function() {
     list("rate_step_size", "rate_step_size", list(pkg = "dials", fun = "rate_step_size")),
     list("n_layers",       "n_layers",       list(pkg = "ggmlR", fun = "ggml_n_layers"))
   )
-  for (a in eng_args) {
-    parsnip::set_model_arg("mlp", "ggml", a[[1]], a[[2]], has_submodel = FALSE,
-                           func = a[[3]])
+  # parsnip < 1.5.0 protects every registered argument name, so translate()
+  # silently drops these from set_engine(). There, leave them unregistered:
+  # they still reach the fit function, they just are not tunable.
+  if (utils::packageVersion("parsnip") >= "1.5.0") {
+    for (a in eng_args) {
+      parsnip::set_model_arg("mlp", "ggml", a[[1]], a[[2]], has_submodel = FALSE,
+                             func = a[[3]])
+    }
   }
 
   # --- fit ----------------------------------------------------------------

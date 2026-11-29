@@ -130,6 +130,12 @@ test_that("parsnip: engine arguments reach the core and are tunable", {
   expect_identical(m$compilation$weight_decay, 0.001)
   expect_lte(length(m$history$train_loss), 30L)
 
+  nl <- ggml_n_layers()
+  expect_s3_class(nl, "quant_param")
+  expect_identical(dials::range_get(nl), list(lower = 1L, upper = 4L))
+
+  # engine arguments are registered (hence tunable) only on parsnip >= 1.5.0
+  skip_if_not_installed("parsnip", "1.5.0")
   tn <- generics::tunable(
     parsnip::mlp(hidden_units = parsnip::tune(), learn_rate = parsnip::tune(),
                  penalty = parsnip::tune()) |>
@@ -139,9 +145,6 @@ test_that("parsnip: engine arguments reach the core and are tunable", {
                           batch_size = parsnip::tune()))
   expect_true(all(c("hidden_units", "learn_rate", "penalty", "n_layers",
                     "stop_iter", "rate_schedule", "batch_size") %in% tn$name))
-  nl <- ggml_n_layers()
-  expect_s3_class(nl, "quant_param")
-  expect_identical(dials::range_get(nl), list(lower = 1L, upper = 4L))
 })
 
 test_that("mlr3: stage-1 parameters train, and the default search space applies", {
