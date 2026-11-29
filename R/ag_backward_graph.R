@@ -274,7 +274,7 @@ ag_backward_resident <- function(on = TRUE) {
                        "sub", "log", "sum", "log_softmax", "slice_rows",
                        "concat_rows", "silu", "rms_norm", "conv2d", "reshape", "permute", "conv_transpose2d",
                        "layer_norm", "pow", "embedding", "batch_norm", "pool2d",
-                       "scatter_add")
+                       "scatter_add", "slice_cols", "concat_cols")
 
 # Ops whose graph-backward rule is checked under an f16 compute dtype: every
 # f16 snapshot it reads either goes to a kernel that takes f16 (and
@@ -286,7 +286,8 @@ ag_backward_resident <- function(on = TRUE) {
                            "sub", "log", "sum", "log_softmax", "slice_rows",
                            "concat_rows", "silu", "rms_norm", "conv2d", "reshape",
                            "permute", "conv_transpose2d", "layer_norm", "pow",
-                           "embedding", "batch_norm", "pool2d", "scatter_add")
+                           "embedding", "batch_norm", "pool2d", "scatter_add",
+                           "slice_cols", "concat_cols")
 
 # Does the current device backend run GGML_OP_GET_ROWS_BACK (ag_embedding's
 # rule)? On Vulkan it needs float atomics, which not every device has. Asked
@@ -461,6 +462,21 @@ ag_backward_profile_report <- function() {
 # accumulate into the inputs. The difference is that a "gradient" here is a
 # graph node, not a matrix, and nothing is computed until the single compute at
 # the end.
+# Ids (character) of the tape's leaves that need a gradient: tensors with
+# requires_grad that some node takes as input and no node produces, in order of
+# first use. Collected per node and joined once: growing one vector with c()
+# over every input of the tape copied it each time, O(n^2) in tape length --
+# the c() left in .ag_bwd_run_graph under Rprof of an LSTM recording at T=256.
+.ag_bwd_wanted_leaves <- function(nodes) {
+  produced <- vapply(nodes, function(nd) as.character(nd$output_id), character(1))
+  wanted <- unlist(lapply(nodes, function(nd) {
+    keep <- vapply(nd$inputs, function(i) is_ag_tensor(i) && isTRUE(i$requires_grad),
+                   logical(1))
+    vapply(nd$inputs[keep], function(i) as.character(i$id), character(1))
+  }), use.names = FALSE)
+  as.character(setdiff(unique(wanted), produced))
+}
+
 .ag_bwd_run_graph <- function(loss, nodes) {
   reason <- .ag_bwd_reject_reason(nodes, loss)
   if (!is.null(reason)) {
@@ -1048,6 +1064,29 @@ ag_backward_profile_report <- function() {
         accumulate(as.character(B$id),
                    ggml_cont(ctx, ggml_view_2d(ctx, g, nd$nrow_b, nc, nb1, nd$nrow_a * es)))
 
+    } else if (identical(nd$op, "slice_cols")) {
+      # dx = g in columns from+1..from+n, zero elsewhere: one pad node along
+      # ne1 = R's columns.
+      x <- inp$x
+      if (is_ag_tensor(x) && isTRUE(x$requires_grad))
+        accumulate(as.character(x$id),
+                   ggml_pad_ext(ctx, g, lp = c(0L, nd$from, 0L, 0L),
+                                rp = c(0L, nd$ncol_x - nd$from - nd$n, 0L, 0L)))
+
+    } else if (identical(nd$op, "concat_cols")) {
+      # d(input k) = columns col_off[k]+1 .. col_off[k]+ncols[k] of g. Columns
+      # are ne1, so each block is contiguous; it is still copied (cont) rather
+      # than passed as a view -- a view as a gradient that ends up a graph
+      # output keeps view_src alive in ggml-alloc. One copy of g in total.
+      nb1 <- ggml_tensor_nb(g)[2L]
+      for (ic in seq_along(nd$inputs)) {
+        xc <- nd$inputs[[ic]]
+        if (is_ag_tensor(xc) && isTRUE(xc$requires_grad))
+          accumulate(as.character(xc$id),
+                     ggml_cont(ctx, ggml_view_2d(ctx, g, nd$nrow, nd$ncols[ic], nb1,
+                                                 nd$col_off[ic] * nb1)))
+      }
+
     } else if (identical(nd$op, "softmax")) {
       # dx = p * (g - colSums(p * g)), the softmax Jacobian applied to g.
       #
@@ -1207,13 +1246,7 @@ ag_backward_profile_report <- function() {
   # intermediates stay as R matrices -- no bus in between.
   #
   # A leaf is a tracked tensor that is not itself the output of any tape node.
-  produced <- vapply(nodes, function(nd) as.character(nd$output_id), character(1))
-  wanted   <- character(0)
-  for (nd in nodes)
-    for (i in nd$inputs)
-      if (is_ag_tensor(i) && isTRUE(i$requires_grad))
-        wanted <- c(wanted, as.character(i$id))
-  wanted <- setdiff(unique(wanted), produced)
+  wanted <- .ag_bwd_wanted_leaves(nodes)
 
   # Component 3 of the resident contract: leave the gradients on the device.
   #

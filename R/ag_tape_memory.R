@@ -143,7 +143,7 @@
 #' ag_tape_memory()
 #' }
 ag_tape_memory <- function(top = 10L, quiet = FALSE) {
-  nodes <- .ag_tape$nodes
+  nodes <- .ag_tape$nodes$get()
   n     <- length(nodes)
 
   # One `seen` set for the whole walk: an object counted once is not counted

@@ -118,7 +118,7 @@ test_that("a checkpointed segment stores no activations", {
          y  = ag_tensor(matrix(runif(n * n, -1, 1), n, n)))
   }
   tape_bytes <- function() {
-    sum(vapply(ggmlR:::.ag_tape$nodes,
+    sum(vapply(ggmlR:::.ag_tape$nodes$get(),
                function(nd) as.numeric(utils::object.size(nd)), numeric(1)))
   }
 

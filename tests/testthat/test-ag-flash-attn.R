@@ -131,7 +131,7 @@ test_that("flash attention collapses the tape to one node", {
   with_grad_tape({
     invisible(ag_flash_attention(q, k, v, h))
   })
-  expect_equal(length(ggmlR:::.ag_tape$nodes), 1L)
+  expect_equal(ggmlR:::.ag_tape$nodes$len(), 1L)
   })
 })
 

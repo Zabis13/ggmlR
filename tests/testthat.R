@@ -5,6 +5,8 @@ if (requireNamespace("mlr3", quietly = TRUE)) library(mlr3)
 if (requireNamespace("parsnip", quietly = TRUE)) library(parsnip)
 
 heavy <- c(
+  "graph-visit-deep",
+  "graph-visit-iterative",
   "normalization",
   "sequence-ops",
   "binary-operations",

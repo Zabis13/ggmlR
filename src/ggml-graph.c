@@ -1111,7 +1111,22 @@ static void ggml_compute_backward(
     GGML_ASSERT(!src2_needs_grads || ggml_are_same_shape(src2, cgraph->grads[isrc2]));
 }
 
-static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_tensor * node, bool compute) {
+// ⚠️ DIVERGENCE from upstream (graph traversal, not a backward op): upstream's
+// ggml_visit_parents_graph is recursive (still so in ggml 0.27.0), one C frame
+// per tensor on the longest dependency chain. With an 8 MB stack a chain of
+// 1e5 nodes built and 3e5 crashed the process (C stack overflow -- not an R
+// error), measured with inst/scripts/probe_graph_visit_depth.R; unrolled loops
+// (RNN over many steps) make such chains. ggml_visit_parents_graph below is the
+// same algorithm with an explicit stack: the same nodes[]/leafs[] order,
+// use_counts and flags (the scheduler, ggml-alloc and the Vulkan graph_optimize
+// depend on that order). After the change 1e6 builds with the same stack.
+// Do NOT take upstream's recursive version back when syncing.
+//
+// ggml_visit_parents_graph_rec is upstream's version, kept as the reference
+// for ggmlr_graph_visit_selfcheck (tests/testthat/test-graph-visit-iterative.R,
+// heavy), which builds the same roots both ways and compares the graphs. When
+// upstream changes its traversal, port the change into BOTH functions.
+static size_t ggml_visit_parents_graph_rec(struct ggml_cgraph * cgraph, struct ggml_tensor * node, bool compute) {
     if (node->op != GGML_OP_NONE && compute) {
         node->flags |= GGML_TENSOR_FLAG_COMPUTE;
     }
@@ -1127,7 +1142,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
             for (int i = 0; i < GGML_MAX_SRC; ++i) {
                 struct ggml_tensor * src = node->src[i];
                 if (src && ((src->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
-                    ggml_visit_parents_graph(cgraph, src, true);
+                    ggml_visit_parents_graph_rec(cgraph, src, true);
                 }
             }
         }
@@ -1148,7 +1163,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
 
         struct ggml_tensor * src = node->src[k];
         if (src) {
-            const size_t src_hash_pos = ggml_visit_parents_graph(cgraph, src, compute);
+            const size_t src_hash_pos = ggml_visit_parents_graph_rec(cgraph, src, compute);
 
             // Update the use count for this operand.
             cgraph->use_counts[src_hash_pos]++;
@@ -1178,6 +1193,235 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
 
     return node_hash_pos;
 }
+
+// One activation of the recursive version above.
+struct ggml_visit_frame {
+    struct ggml_tensor * node;
+    size_t               hash_pos;
+    int                  i;        // next src slot to look at
+    bool                 compute;
+    bool                 visited;  // the "already visited" branch: only spreads the
+                                   // compute flag, ignores what its children return
+};
+
+// The entry of the recursive version: flag, hash lookup, and either a frame to
+// push (returns true) or an immediate return value in *pos (returns false).
+static bool ggml_visit_enter(struct ggml_cgraph * cgraph, struct ggml_tensor * node, bool compute,
+                             struct ggml_visit_frame * frame, size_t * pos) {
+    if (node->op != GGML_OP_NONE && compute) {
+        node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    }
+
+    const size_t h = ggml_hash_find(&cgraph->visited_hash_set, node);
+    GGML_ASSERT(h != GGML_HASHSET_FULL);
+    *pos = h;
+
+    if (ggml_bitset_get(cgraph->visited_hash_set.used, h)) {
+        if (!compute) {
+            return false;
+        }
+        frame->node = node; frame->hash_pos = h; frame->i = 0;
+        frame->compute = true; frame->visited = true;
+        return true;
+    }
+
+    cgraph->visited_hash_set.keys[h] = node;
+    ggml_bitset_set(cgraph->visited_hash_set.used, h);
+    cgraph->use_counts[h] = 0;
+
+    frame->node = node; frame->hash_pos = h; frame->i = 0;
+    frame->compute = compute; frame->visited = false;
+    return true;
+}
+
+// The exit of the recursive version for a newly seen node.
+static void ggml_visit_append(struct ggml_cgraph * cgraph, struct ggml_tensor * node) {
+    if (node->op == GGML_OP_NONE && !(node->flags & GGML_TENSOR_FLAG_PARAM)) {
+        // reached a leaf node, not part of the gradient graph (e.g. a constant)
+        GGML_ASSERT(cgraph->n_leafs < cgraph->size);
+
+        if (strlen(node->name) == 0) {
+            ggml_format_name(node, "leaf_%d", cgraph->n_leafs);
+        }
+
+        cgraph->leafs[cgraph->n_leafs] = node;
+        cgraph->n_leafs++;
+    } else {
+        GGML_ASSERT(cgraph->n_nodes < cgraph->size);
+
+        if (strlen(node->name) == 0) {
+            ggml_format_name(node, "node_%d", cgraph->n_nodes);
+        }
+
+        cgraph->nodes[cgraph->n_nodes] = node;
+        cgraph->n_nodes++;
+    }
+}
+
+#define GGML_VISIT_LOCAL_FRAMES 256
+
+static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_tensor * node, bool compute) {
+    struct ggml_visit_frame   local[GGML_VISIT_LOCAL_FRAMES];
+    struct ggml_visit_frame * st  = local;
+    size_t                    cap = GGML_VISIT_LOCAL_FRAMES;
+    size_t                    n   = 0;
+
+    struct ggml_visit_frame f;
+    size_t pos;
+    if (!ggml_visit_enter(cgraph, node, compute, &f, &pos)) {
+        return pos;
+    }
+    const size_t root_pos = f.hash_pos;
+    st[n++] = f;
+
+    while (n > 0) {
+        struct ggml_visit_frame * top = &st[n - 1];
+
+        if (top->i < GGML_MAX_SRC) {
+            const int i = top->i++;
+            struct ggml_tensor * src;
+            bool child_compute;
+            if (top->visited) {
+                src = top->node->src[i];
+                if (src == NULL || (src->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                    continue;
+                }
+                child_compute = true;
+            } else {
+                const int k =
+                    (cgraph->order == GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT) ? i :
+                    (cgraph->order == GGML_CGRAPH_EVAL_ORDER_RIGHT_TO_LEFT) ? (GGML_MAX_SRC-1-i) :
+                    /* unknown order, just fall back to using i */ i;
+                src = top->node->src[k];
+                if (src == NULL) {
+                    continue;
+                }
+                child_compute = top->compute;
+            }
+
+            const bool parent_counts = !top->visited;
+            if (ggml_visit_enter(cgraph, src, child_compute, &f, &pos)) {
+                if (n == cap) {
+                    struct ggml_visit_frame * ns;
+                    if (st == local) {
+                        ns = (struct ggml_visit_frame *) malloc(2 * cap * sizeof(*ns));
+                        GGML_ASSERT(ns != NULL && "ggml_visit_parents_graph: out of memory");
+                        memcpy(ns, local, n * sizeof(*ns));
+                    } else {
+                        ns = (struct ggml_visit_frame *) realloc(st, 2 * cap * sizeof(*ns));
+                        GGML_ASSERT(ns != NULL && "ggml_visit_parents_graph: out of memory");
+                    }
+                    st  = ns;
+                    cap = 2 * cap;
+                }
+                st[n++] = f;
+            } else if (parent_counts) {
+                // Update the use count for this operand.
+                cgraph->use_counts[pos]++;
+            }
+            continue;
+        }
+
+        // every source done: the return of the recursive call
+        const struct ggml_visit_frame done = *top;
+        n--;
+        if (!done.visited) {
+            ggml_visit_append(cgraph, done.node);
+        }
+        if (n > 0 && !st[n - 1].visited) {
+            // Update the use count for this operand.
+            cgraph->use_counts[done.hash_pos]++;
+        }
+    }
+
+    if (st != local) {
+        free(st);
+    }
+    return root_pos;
+}
+
+// ggmlR: build the same roots with the recursive (upstream reference) and the
+// iterative traversal into two graphs of `size` (allocated in ctx) and compare nodes[],
+// leafs[], use_counts and the tensor flags. compute[i] is the compute argument
+// for roots[i] (false = ggml_build_forward_order). The COMPUTE flag lives on the
+// tensors, so it is cleared on every reachable tensor before each build.
+// Returns 0 when identical; otherwise writes the first difference into msg.
+int ggmlr_graph_visit_selfcheck(struct ggml_context * ctx, struct ggml_tensor ** roots,
+                                const int * compute, int n_roots, int order, size_t size,
+                                char * msg, size_t msg_len, int * n_nodes, int * n_leafs) {
+    struct ggml_cgraph * gs = ggml_new_graph_custom(ctx, size, false);
+    struct ggml_cgraph * ga = ggml_new_graph_custom(ctx, size, false);
+    struct ggml_cgraph * gb = ggml_new_graph_custom(ctx, size, false);
+    *n_nodes = 0;
+    *n_leafs = 0;
+    if (gs == NULL || ga == NULL || gb == NULL) {
+        snprintf(msg, msg_len, "context too small for three graphs of %zu", size);
+        return -1;
+    }
+    gs->order = ga->order = gb->order = (enum ggml_cgraph_eval_order) order;
+
+    // the reachable set (any traversal finds the same set)
+    for (int r = 0; r < n_roots; r++) ggml_visit_parents_graph_rec(gs, roots[r], true);
+    const int n_all = gs->n_nodes + gs->n_leafs;
+    struct ggml_tensor ** all = (struct ggml_tensor **) malloc((size_t) (n_all > 0 ? n_all : 1) * sizeof(*all));
+    int32_t * fa = (int32_t *) malloc((size_t) (n_all > 0 ? n_all : 1) * sizeof(*fa));
+    GGML_ASSERT(all != NULL && fa != NULL);
+    for (int j = 0; j < gs->n_nodes; j++) all[j] = gs->nodes[j];
+    for (int j = 0; j < gs->n_leafs; j++) all[gs->n_nodes + j] = gs->leafs[j];
+
+    int rc = 0;
+    msg[0] = '\0';
+
+    for (int j = 0; j < n_all; j++) all[j]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+    for (int r = 0; r < n_roots; r++) ggml_visit_parents_graph_rec(ga, roots[r], compute[r] != 0);
+    for (int j = 0; j < n_all; j++) fa[j] = all[j]->flags;
+
+    for (int j = 0; j < n_all; j++) all[j]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+    for (int r = 0; r < n_roots; r++) ggml_visit_parents_graph(gb, roots[r], compute[r] != 0);
+
+    *n_nodes = ga->n_nodes;
+    *n_leafs = ga->n_leafs;
+    if (ga->n_nodes != gb->n_nodes || ga->n_leafs != gb->n_leafs) {
+        snprintf(msg, msg_len, "counts differ: nodes %d vs %d, leafs %d vs %d",
+                 ga->n_nodes, gb->n_nodes, ga->n_leafs, gb->n_leafs);
+        rc = 1;
+    }
+    for (int j = 0; rc == 0 && j < ga->n_nodes; j++) {
+        if (ga->nodes[j] != gb->nodes[j]) {
+            snprintf(msg, msg_len, "nodes[%d] differs", j);
+            rc = 1;
+        }
+    }
+    for (int j = 0; rc == 0 && j < ga->n_leafs; j++) {
+        if (ga->leafs[j] != gb->leafs[j]) {
+            snprintf(msg, msg_len, "leafs[%d] differs", j);
+            rc = 1;
+        }
+    }
+    for (int j = 0; rc == 0 && j < n_all; j++) {
+        const size_t ha = ggml_hash_find(&ga->visited_hash_set, all[j]);
+        const size_t hb = ggml_hash_find(&gb->visited_hash_set, all[j]);
+        if (ha == GGML_HASHSET_FULL || hb == GGML_HASHSET_FULL ||
+            !ggml_bitset_get(ga->visited_hash_set.used, ha) ||
+            !ggml_bitset_get(gb->visited_hash_set.used, hb)) {
+            snprintf(msg, msg_len, "tensor %d missing from a visited set", j);
+            rc = 1;
+        } else if (ga->use_counts[ha] != gb->use_counts[hb]) {
+            snprintf(msg, msg_len, "use_counts differ for tensor %d: %d vs %d",
+                     j, ga->use_counts[ha], gb->use_counts[hb]);
+            rc = 1;
+        } else if (fa[j] != all[j]->flags) {
+            snprintf(msg, msg_len, "flags differ for tensor %d: %d vs %d",
+                     j, (int) fa[j], (int) all[j]->flags);
+            rc = 1;
+        }
+    }
+
+    free(all);
+    free(fa);
+    return rc;
+}
+
 
 static void ggml_build_forward_impl(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor, bool expand, bool compute) {
     if (!expand) {

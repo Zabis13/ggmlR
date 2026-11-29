@@ -11,7 +11,7 @@ source_autograd()
 
 # Tiny wrapper: reset tape counter between tests so IDs are stable
 reset_tape <- function() {
-  .ag_tape$nodes   <- list()
+  .ag_tape$nodes$reset()
   .ag_tape$enabled <- FALSE
 }
 

@@ -84,6 +84,13 @@ test_that("f16 graph backward: dense ops, losses, norms, shape ops", {
       # each column as a 2 x 3 block, axes swapped (prod(shape) = rows = 6)
       h <- ag_reshape(ag_permute(h, c(2L, 3L), c(2L, 1L)), 6L, 8L)
       ag_sum(ag_mul(ag_matmul(W2, h), ag_tensor(matrix(seq_len(24) / 24, 3, 8))))
+    },
+    cols = function(x, W1, b1, W2) {
+      h <- ag_matmul(W1, x)                                   # [6, 8]
+      # columns reordered through unequal slices joined in a different order
+      h <- ag_concat_cols(ag_slice_cols(h, 5L, 3L), ag_slice_cols(h, 0L, 1L),
+                          ag_slice_cols(h, 1L, 4L))
+      ag_sum(ag_mul(ag_matmul(W2, h), ag_tensor(matrix(seq_len(24) / 24, 3, 8))))
     })
   for (nm in names(cases)) {
     f <- cases[[nm]]

@@ -1382,6 +1382,45 @@ GGML_PREC_F32 <- 10L
   )
 }
 
+# Columns from+1..from+n: columns are ne1, so the block is one contiguous run
+# starting from * nb1 bytes in; made contiguous as a tensor of its own all the
+# same (a view as a result would alias x).
+.ag_gpu_slice_cols <- function(x_data, from, n) {
+  nr <- .ag_nrow(x_data)
+  .ag_run_op(
+    op_fn = function(ctx, ptrs) {
+      x  <- ptrs[[1L]]
+      nb <- ggml_tensor_nb(x)
+      ggml_cont(ctx, ggml_view_2d(ctx, x, nr, n, nb[2L], offset = from * nb[2L]))
+    },
+    inputs    = list(x_data),
+    out_shape = c(nr, n),
+    resident  = .ag_is_handle(x_data)
+  )
+}
+
+# cbind of a list: ggml_concat along ne1 (R's columns) in a balanced tree --
+# pairs (1,2), (3,4), ..., an odd last one carried to the end -- so the order
+# of the inputs is kept and the depth is log2(length) rather than a chain.
+.ag_gpu_concat_cols <- function(datas, nr, nc) {
+  .ag_run_op(
+    op_fn = function(ctx, ptrs) {
+      ts <- ptrs
+      while (length(ts) > 1L) {
+        k <- length(ts)
+        nxt <- lapply(seq(1L, k - 1L, by = 2L),
+                      function(i) ggml_concat(ctx, ts[[i]], ts[[i + 1L]], 1L))
+        if (k %% 2L == 1L) nxt <- c(nxt, ts[k])
+        ts <- nxt
+      }
+      ts[[1L]]
+    },
+    inputs    = unname(datas),
+    out_shape = c(nr, nc),
+    resident  = any(vapply(datas, .ag_is_handle, logical(1)))
+  )
+}
+
 # rbind(a, b): concat along ne0, which is R's rows.
 .ag_gpu_concat_rows <- function(a_data, b_data) {
   .ag_run_op(

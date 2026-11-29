@@ -40,7 +40,7 @@
 
 .ag_tape <- new.env(parent = emptyenv())
 .ag_tape$enabled  <- FALSE
-.ag_tape$nodes    <- list()
+.ag_tape$nodes    <- .ag_queue()   # tape nodes in record order: $push/$get/$len/$reset/$set
 
 .ag_id_counter <- new.env(parent = emptyenv())
 .ag_id_counter$n <- 0L
@@ -210,12 +210,15 @@ ag_record <- function(output, grad_fn, inputs, op = NULL, ...) {
   if (!.ag_tape$enabled) return(invisible(NULL))
   any_grad <- any(vapply(inputs, function(i) is_ag_tensor(i) && isTRUE(i$requires_grad), logical(1)))
   if (!any_grad) return(invisible(NULL))
-  .ag_tape$nodes <- c(.ag_tape$nodes, list(c(list(
+  # A queue (.ag_queue, R/ag_defer.R): `c(nodes, list(node))` copied the whole
+  # tape on every recorded op, O(n^2) in tape length -- ~0.6 ms/step of an LSTM
+  # recording at T=512 under Rprof, growing with T.
+  .ag_tape$nodes$push(c(list(
     output_id = output$id,
     grad_fn   = grad_fn,
     inputs    = inputs,
     op        = op
-  ), list(...))))
+  ), list(...)))
   invisible(NULL)
 }
 
@@ -273,7 +276,7 @@ ag_grad <- function(x) {
 #' }
 with_grad_tape <- function(expr) {
   .ag_tape$enabled <- TRUE
-  .ag_tape$nodes   <- list()
+  .ag_tape$nodes$reset()
 
   if (.ag_device_state$device != "cpu") {
     # Pass scope only: graph nodes and activations from the previous step go,
@@ -1024,7 +1027,7 @@ backward <- function(loss) {
   if (.ag_bwd_is_enabled()) {
     prof_t0 <- if (isTRUE(.ag_bwd$prof)) Sys.time() else NULL
     graph_grads <- tryCatch(
-      .ag_bwd_run_graph(loss, .ag_tape$nodes),
+      .ag_bwd_run_graph(loss, .ag_tape$nodes$get()),
       error = function(e) {
         # An ERROR in the graph path is not a refusal: it is a bug the closures
         # would hide (a test passed for months that way). Strict mode -- for
@@ -1073,7 +1076,7 @@ backward <- function(loss) {
   grads <- new.env(hash = TRUE, parent = emptyenv())
   assign(as.character(loss$id), matrix(1.0), envir = grads)
 
-  nodes <- rev(.ag_tape$nodes)
+  nodes <- rev(.ag_tape$nodes$get())
 
   for (node in nodes) {
     grad_out <- get0(as.character(node$output_id), envir = grads)
@@ -1117,7 +1120,7 @@ backward <- function(loss) {
   # a doubled gradient still trains (just with an inflated learning rate), so
   # nothing about it is visible without differentiating against a reference.
   seen <- new.env(hash = TRUE, parent = emptyenv())
-  for (node in .ag_tape$nodes) {
+  for (node in .ag_tape$nodes$get()) {
     for (inp in node$inputs) {
       if (!is_ag_tensor(inp) || !isTRUE(inp$requires_grad)) next
       key <- as.character(inp$id)
@@ -1488,7 +1491,7 @@ optimizer_sgd <- function(params, lr = 0.01, momentum = 0.0,
     # them at the next tape reset has nothing left worth saving. Clearing it
     # avoids downloading gradients the optimizer has already consumed.
     .ag_forget_pending_grads()
-    .ag_tape$nodes <- list()
+    .ag_tape$nodes$reset()
   }
 
   # Checkpoint support (see .ag_opt_state): velocity and accum_count.
@@ -1706,7 +1709,7 @@ optimizer_adamw <- function(params, lr = 1e-3, beta1 = 0.9, beta2 = 0.999,
     # them at the next tape reset has nothing left worth saving. Clearing it
     # avoids downloading gradients the optimizer has already consumed.
     .ag_forget_pending_grads()
-    .ag_tape$nodes <- list()
+    .ag_tape$nodes$reset()
   }
 
   # Checkpoint support (see .ag_opt_state): m, v, t and accum_count.
@@ -2294,6 +2297,151 @@ ag_concat_rows <- function(a, b) {
     # graph rule: a row slice of g for each operand that wants a gradient
     ag_record(out, grad_fn, list(a = a, b = b), op = "concat_rows",
               nrow_a = ra, nrow_b = rb)
+  }
+  out
+}
+
+#' Slice a range of columns
+#'
+#' Returns columns \code{from + 1} to \code{from + n} of \code{x} (\code{from}
+#' is 0-based), e.g. one time step of a sequence packed along the batch axis.
+#' The column counterpart of \code{\link{ag_slice_rows}}: on the GPU a view made
+#' contiguous on the device, with nothing crossing the bus; inside
+#' \code{\link{ag_capture}()} \code{from} and \code{n} are constants of the
+#' recording.
+#'
+#' The gradient is \code{g} in the sliced columns and zero elsewhere.
+#'
+#' @param x ag_tensor (or matrix) with at least \code{from + n} columns
+#' @param from 0-based index of the first column
+#' @param n Number of columns
+#' @return ag_tensor of shape \code{nrow(x) x n}
+#' @seealso \code{\link{ag_concat_cols}}, \code{\link{ag_slice_rows}}
+#' @export
+#' @examples
+#' x <- ag_tensor(matrix(1:12, 3, 4))
+#' as.matrix(ag_slice_cols(x, 1, 2))
+ag_slice_cols <- function(x, from, n) {
+  device <- if (is_ag_tensor(x)) x$device else "cpu"
+  x_data <- if (device == "gpu") .ag_operand(x) else .ag_data(x)
+  if (!is.matrix(x_data) && !.ag_is_handle(x_data)) x_data <- matrix(x_data, ncol = 1L)
+  nr <- .ag_nrow(x_data); nc <- .ag_ncol(x_data)
+  ok <- function(v) is.numeric(v) && length(v) == 1L && !is.na(v) && v == round(v)
+  if (!ok(from) || from < 0)
+    stop("ag_slice_cols: from must be a non-negative whole number", call. = FALSE)
+  if (!ok(n) || n < 1)
+    stop("ag_slice_cols: n must be a positive whole number", call. = FALSE)
+  if (from + n > nc)
+    stop(sprintf("ag_slice_cols: columns %d..%d are outside x (%d columns)",
+                 as.integer(from), as.integer(from + n - 1), nc), call. = FALSE)
+  from <- as.integer(from); n <- as.integer(n)
+
+  if (device == "gpu") {
+    out <- .ag_wrap_result(.ag_gpu_slice_cols(x_data, from, n), device)
+  } else {
+    out <- ag_tensor(x_data[, from + seq_len(n), drop = FALSE], device = device)
+  }
+  out$requires_grad <- is_ag_tensor(x) && x$requires_grad
+  if (out$requires_grad) {
+    grad_fn <- function(grad_out) {
+      dx <- matrix(0, nr, nc)
+      dx[, from + seq_len(n)] <- .ag_as_matrix(grad_out)
+      list(x = dx)
+    }
+    out$grad_fn <- grad_fn
+    # graph rule: pad g with `from` zero columns before and the rest after
+    ag_record(out, grad_fn, list(x = x), op = "slice_cols",
+              from = from, n = n, ncol_x = nc)
+  }
+  out
+}
+
+#' Concatenate tensors by columns
+#'
+#' \code{cbind} for ag_tensors: joins any number of tensors with the same
+#' number of rows side by side, in the order given -- e.g. the per-step outputs
+#' of a recurrent layer into one \code{[hidden, T * B]} matrix. Pass the tensors
+#' as arguments, \code{ag_concat_cols(a, b, c)}, or as one list,
+#' \code{ag_concat_cols(list(a, b, c))} (then no further arguments).
+#'
+#' One node on the tape whatever the number of inputs. On the GPU the join is a
+#' balanced tree of \code{ggml_concat} along the columns, so a long list is
+#' \code{log2(T)} deep rather than a chain. The gradient of each input is its
+#' own columns of the incoming gradient; an input without gradient gets none.
+#' A single input is returned as it is (the same tensor, no copy, no tape
+#' node). All tensors must share the dtype.
+#'
+#' @param ... ag_tensors (or matrices) with the same number of rows, or one
+#'   list of them
+#' @return ag_tensor with the rows of the inputs and the sum of their columns
+#' @seealso \code{\link{ag_slice_cols}}, \code{\link{ag_concat_rows}}
+#' @export
+#' @examples
+#' a <- ag_tensor(matrix(1:4, 2, 2)); b <- ag_tensor(matrix(5:6, 2, 1))
+#' as.matrix(ag_concat_cols(a, b))
+#' as.matrix(ag_concat_cols(list(b, a, b)))
+ag_concat_cols <- function(...) {
+  args <- list(...)
+  if (length(args) >= 1L && is.list(args[[1L]]) && !is_ag_tensor(args[[1L]])) {
+    if (length(args) > 1L)
+      stop("ag_concat_cols: pass the tensors as arguments or as one list, not both",
+           call. = FALSE)
+    xs <- args[[1L]]
+  } else {
+    xs <- args
+  }
+  if (!length(xs)) stop("ag_concat_cols: no tensors given", call. = FALSE)
+  if (length(xs) == 1L) {
+    x <- xs[[1L]]
+    return(if (is_ag_tensor(x)) x else ag_tensor(as.matrix(x)))
+  }
+
+  device <- do.call(.ag_result_device, unname(xs))
+  dts <- vapply(xs, function(t) if (is_ag_tensor(t)) t$dtype %||% "f32" else NA_character_,
+                character(1))
+  known <- which(!is.na(dts))
+  if (length(known) > 1L) {
+    k <- known[dts[known] != dts[known[1L]]]
+    if (length(k))
+      stop(sprintf("ag_concat_cols: input %d is %s, input %d is %s; the dtypes must match",
+                   known[1L], dts[known[1L]], k[1L], dts[k[1L]]), call. = FALSE)
+  }
+  as_op <- function(t) {
+    d <- if (device == "gpu") .ag_operand(t) else .ag_data(t)
+    if (!is.matrix(d) && !.ag_is_handle(d)) d <- matrix(d, ncol = 1L)
+    d
+  }
+  datas <- lapply(xs, as_op)
+  nrs <- vapply(datas, function(d) as.integer(.ag_nrow(d)), integer(1))
+  ncs <- vapply(datas, function(d) as.integer(.ag_ncol(d)), integer(1))
+  bad <- which(nrs != nrs[1L])
+  if (length(bad))
+    stop(sprintf(paste0("ag_concat_cols: input %d has %d rows, input 1 has %d; ",
+                        "all inputs must have the same number of rows"),
+                 bad[1L], nrs[bad[1L]], nrs[1L]), call. = FALSE)
+  nr <- nrs[1L]
+
+  if (device == "gpu") {
+    out <- .ag_wrap_result(.ag_gpu_concat_cols(datas, nr, sum(ncs)), device)
+  } else {
+    out <- ag_tensor(do.call(cbind, unname(datas)), device = device)
+  }
+  on   <- vapply(xs, function(t) is_ag_tensor(t) && isTRUE(t$requires_grad), logical(1))
+  offs <- c(0L, cumsum(ncs))[seq_along(ncs)]
+  out$requires_grad <- any(on)
+  if (out$requires_grad) {
+    nms <- paste0("x", seq_along(xs))
+    grad_fn <- function(grad_out) {
+      g <- .ag_as_matrix(grad_out)
+      res <- lapply(seq_along(xs), function(k)
+        if (on[k]) g[, offs[k] + seq_len(ncs[k]), drop = FALSE])
+      names(res) <- nms
+      res
+    }
+    out$grad_fn <- grad_fn
+    # graph rule: a column slice of g for each input that wants a gradient
+    ag_record(out, grad_fn, stats::setNames(unname(xs), nms), op = "concat_cols",
+              nrow = nr, col_off = offs, ncols = ncs)
   }
   out
 }

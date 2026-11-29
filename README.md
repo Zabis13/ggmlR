@@ -1193,62 +1193,56 @@ read them with `ggmlR:::ag_backward_profile_report()`.
 
 ### When the GPU is worth it on the `ag_*` path
 
-Short answer: for the `ag_*` ops on their own, on the hardware measured so far,
-it is not — and the reason is worth knowing before reaching for `ag_device("gpu")`.
+Measured with `inst/scripts/measure_ag_gpu_threshold.R` on an RX 9070 (radv,
+which announces itself as non-conformant) against a multi-threaded CPU BLAS.
+Times are milliseconds, lower is better; re-run the script before generalising
+to other hardware.
 
-⚠️ **The table below predates device residency and has not been re-measured.**
-It was taken when every `ag_*` operation uploaded its operands and downloaded
-its result, which is no longer what happens on the ops listed in "Keeping
-tensors on the device" — a step now costs 8 crossings rather than 10, and the
-forward's share of them no longer grows with depth. Treat these numbers as the
-shape of the old problem, and re-run
-`inst/scripts/measure_ag_gpu_threshold.R` before deciding anything from them.
+**What decides it is the whole training step** — forward, backward and Adam,
+with the loss read back every step, as a training loop does. The same step,
+four ways:
 
-Every `ag_*` operation is executed on its own: `.ag_run_op` creates tensors for
-the inputs, uploads their data, builds a one-node graph, computes it and reads
-the result back. The arithmetic is a small part of that. A trivial `ag_scale`
-on a 4 MB operand costs about 16 ms, and the cost tracks the bytes moved at
-roughly 4 ms/MB — more than a 1024×1024 matmul takes on the CPU altogether.
+| model, size × batch | CPU | GPU op by op | GPU `ag_graph_mode` | GPU `ag_capture_step` |
+|---|---|---|---|---|
+| MLP 4 × 64, batch 64 | 2.17 | 10.58 | 7.71 | **0.70** |
+| MLP 4 × 64, batch 1024 | 10.08 | 10.77 | 7.93 | **0.97** |
+| MLP 4 × 256, batch 64 | 13.61 | 11.58 | 8.01 | **0.70** |
+| MLP 4 × 256, batch 1024 | 51.01 | 11.23 | 8.76 | **1.36** |
+| MLP 4 × 1024, batch 64 | 120.02 | 10.79 | 8.45 | **1.25** |
+| MLP 4 × 1024, batch 1024 | 411.31 | 20.33 | 22.70 | **6.22** |
+| LSTM T=32, hidden 64, batch 16 | 61.66 | 360.58 | 240.30 | **6.95** |
+| LSTM T=32, hidden 64, batch 256 | 364.16 | 295.75 | 247.32 | **10.74** |
+| LSTM T=32, hidden 256, batch 16 | 199.68 | 319.01 | 214.62 | **7.60** |
+| LSTM T=32, hidden 256, batch 256 | 618.88 | 346.74 | 254.04 | **14.04** |
 
-The consequence is that the usual intuition, "it will pay off once the matrices
-are big enough", does not hold here. Measured with
-`inst/scripts/measure_ag_gpu_threshold.R` (radv, multi-threaded BLAS on the CPU
-side):
+Three things follow.
 
-| what grows | CPU vs GPU |
-|---|---|
-| layer size `d`, batch 64 | CPU ahead throughout, and the gap **widens**: 1.5× at `d=1024`, 12.7× at `d=2048` |
-| batch, layer fixed at 512 | gap narrows 14× → 1.35× and then flattens; it does not cross over |
-| 4-layer MLP forward | steady 4.2–4.9× for the CPU at every size — per-op cost compounds with depth |
-| `ag_flash_attention` | 1.26× for the GPU at `d_model=64`, a tie at 256 and 512 |
+- **`ag_capture_step` is how to train on the GPU.** It was 3–96× faster than
+  the CPU on every row, including the smallest MLP (0.70 ms against 2.17 ms).
+  The step is recorded once and replayed as two graphs (forward + backward,
+  then the optimizer), so a replay costs no per-op work in R at all.
+- **Without capture the GPU has a floor**, about 8–11 ms per MLP step and
+  210–360 ms per LSTM step whatever the size. That is the cost of recording
+  the ops in R, not of the device. Op by op and `ag_graph_mode` beat the CPU
+  only once the layers are large (here from d = 256 at batch 1024, or d = 1024);
+  for small models and for recurrent ones they lose to the CPU.
+- **Single ops** cross over at moderate sizes. A `[d, d] × [d, 64]` matmul is
+  faster on the GPU from d = 1024 (1.8×, 3.4× at d = 2048); at d = 512 it is
+  even. `ag_flash_attention` is 1.8–5.2× faster on the GPU from
+  `d_model = 64`. Sections 1–4 of the script have the full sweeps.
 
-Two things follow. Growing the layer makes it worse, not better: the upload
-grows with `d²` while the CPU side has BLAS threading to fall back on. Growing
-the batch is the direction that helps — the weight upload is paid once per call
-however wide the batch is — but it converges to about 1.35× rather than crossing
-zero.
+Where that leaves the choice:
 
-The last row is the useful one. `ag_flash_attention` uploads Q, K and V once and
-runs the whole attention inside a single call, which is the best case for this
-execution model: no repeated uploads at all. It reaches parity with the CPU, not
-a win. So an upload cache for unchanged operands — the obvious next optimisation,
-and a real one — would narrow the gap rather than reverse it.
-
-Where that leaves the GPU path:
-
-- **Use it** when the alternative is not the CPU: models whose weights do not fit
-  in host memory comfortably, work already resident on the device, or the
-  `nn_*` sequential/functional path, which builds one graph for the whole model
-  and does not pay per-op upload at all.
-- **Do not reach for it** to speed up an `ag_*` chain on this class of hardware.
-  Set `ag_device("cpu")` — the default — and the same code runs faster.
-- **Re-measure** on different hardware before generalising. These numbers come
-  from radv, which announces itself as non-conformant, against a multi-threaded
-  CPU BLAS. A proprietary driver, or a card with much greater memory bandwidth,
-  is a different experiment.
+- **Training with fixed shapes per step** (most training loops, recurrent PPO
+  included): `ag_device("gpu")` and `ag_capture_step()`.
+- **Exploratory or variable-shape code** run op by op: the CPU (the default) is
+  faster for small models; the GPU pays off once layers reach about 1024.
+- **Re-measure** on different hardware: a proprietary driver, or a card with a
+  different memory bandwidth, is a different experiment.
 
 ```bash
-Rscript inst/scripts/measure_ag_gpu_threshold.R   # the table above
+Rscript inst/scripts/measure_ag_gpu_threshold.R   # the tables above
+GGMLR_TH_SECTIONS=5,6 Rscript inst/scripts/measure_ag_gpu_threshold.R   # training steps only
 Rscript inst/scripts/measure_ag_upload_cost.R     # where the time inside one op goes
 ```
 
@@ -1258,8 +1252,8 @@ Vulkan backend behaves quite differently there.
 
 ### Keeping tensors on the device
 
-The per-op round trip above has an obvious remedy — leave values on the device —
-and it now applies to the whole training step. Four kinds of tensor stay in
+Each `ag_*` op used to upload its operands and read its result back; the remedy
+is to leave values on the device, and it now applies to the whole training step. Four kinds of tensor stay in
 backend buffers:
 
 * **weights** — `ag_param()` uploads once into a residency pool that survives

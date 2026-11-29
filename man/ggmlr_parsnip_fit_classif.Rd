@@ -19,6 +19,7 @@ ggmlr_parsnip_fit_classif(
   optimizer = "adam",
   backend = "auto",
   seed = NULL,
+  weight_decay = 0,
   ...
 )
 }
@@ -50,6 +51,9 @@ ggmlr_parsnip_fit_classif(
 \item{backend}{One of `"auto"`, `"cpu"`, `"vulkan"`.}
 
 \item{seed}{Optional integer RNG seed for reproducible weight init / training.}
+
+\item{weight_decay}{Decoupled weight decay passed to [ggml_compile()]
+(0 = none; the `penalty` of the linear-model engines).}
 
 \item{...}{Unused.}
 }

@@ -9,7 +9,7 @@
 test_that("an empty tape reports zero", {
   ag_device("cpu")
   tape <- get(".ag_tape", envir = asNamespace("ggmlR"))
-  tape$nodes <- list()
+  tape$nodes$reset()
   r <- ag_tape_memory(quiet = TRUE)
   expect_equal(r$nodes, 0L)
   expect_equal(r$bytes_total, 0)

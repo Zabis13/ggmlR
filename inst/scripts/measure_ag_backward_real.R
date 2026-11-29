@@ -101,7 +101,7 @@ measure <- function(build, label) {
   ag_backward_graph(FALSE)
   ref <- build(); backward(ref$loss)
   ref_g <- lapply(ref$params, function(p) p$grad)
-  n_nodes <- length(ag_tape$nodes)
+  n_nodes <- ag_tape$nodes$len()
 
   ag_backward_graph(TRUE)
   got <- build(); backward(got$loss)

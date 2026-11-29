@@ -250,10 +250,14 @@ ag_gru <- function(input_size, hidden_size, init = c("rl", "torch")) {
 .ag_lstm_step <- function(env, x, state, H) {
   g <- ag_add(ag_add(ag_matmul(env$weight_ih, x), env$bias_ih),
               ag_add(ag_matmul(env$weight_hh, state$h), env$bias_hh))
-  i  <- ag_sigmoid(ag_slice_rows(g, 0L, H))
-  f  <- ag_sigmoid(ag_slice_rows(g, H, H))
+  # One sigmoid over the whole [4H] block, i/f/o sliced from it, instead of a
+  # slice + sigmoid per gate: fewer tape ops per step (the g rows of `s` are
+  # computed and unused -- H extra sigmoids, cheaper than two more nodes).
+  s  <- ag_sigmoid(g)
+  i  <- ag_slice_rows(s, 0L, H)
+  f  <- ag_slice_rows(s, H, H)
+  o  <- ag_slice_rows(s, 3L * H, H)
   gg <- ag_tanh(ag_slice_rows(g, 2L * H, H))
-  o  <- ag_sigmoid(ag_slice_rows(g, 3L * H, H))
   c_new <- ag_add(ag_mul(f, state$c), ag_mul(i, gg))
   list(h = ag_mul(o, ag_tanh(c_new)), c = c_new)
 }
@@ -262,8 +266,10 @@ ag_gru <- function(input_size, hidden_size, init = c("rl", "torch")) {
   gi <- ag_add(ag_matmul(env$weight_ih, x), env$bias_ih)
   gh <- ag_add(ag_matmul(env$weight_hh, state$h), env$bias_hh)
   part <- function(m, k) ag_slice_rows(m, k * H, H)
-  r <- ag_sigmoid(ag_add(part(gi, 0L), part(gh, 0L)))
-  z <- ag_sigmoid(ag_add(part(gi, 1L), part(gh, 1L)))
+  # r and z share one add + sigmoid over their [2H] rows, then are sliced.
+  rz <- ag_sigmoid(ag_add(ag_slice_rows(gi, 0L, 2L * H), ag_slice_rows(gh, 0L, 2L * H)))
+  r <- ag_slice_rows(rz, 0L, H)
+  z <- ag_slice_rows(rz, H, H)
   n <- ag_tanh(ag_add(part(gi, 2L), ag_mul(r, part(gh, 2L))))
   # (1 - z) n + z h = n + z (h - n)
   list(h = ag_add(n, ag_mul(z, ag_sub(state$h, n))))

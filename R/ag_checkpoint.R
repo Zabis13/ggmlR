@@ -116,12 +116,12 @@ ag_checkpoint <- function(fn, ...) {
   # every op after it would go unrecorded, and the RNG stream would keep
   # whatever draws the half-run segment made -- so one failed checkpoint would
   # silently change the random numbers the rest of the model sees.
-  saved_nodes <- .ag_tape$nodes
+  saved_nodes <- .ag_tape$nodes$get()
   .ag_tape$enabled <- FALSE
   out_val <- tryCatch(.ag_data(fn(...)),
                       finally = {
                         .ag_tape$enabled <- TRUE
-                        .ag_tape$nodes   <- saved_nodes
+                        .ag_tape$nodes$set(saved_nodes)
                         assign(".Random.seed", rng_state, envir = globalenv())
                       })
 
@@ -167,12 +167,12 @@ ag_checkpoint <- function(fn, ...) {
   # Recorded with no `op`, so the graph backward path declines a tape holding a
   # checkpoint rather than trying to emit it -- the segment is R code, not a
   # rule it can turn into graph nodes.
-  .ag_tape$nodes <- c(.ag_tape$nodes, list(list(
+  .ag_tape$nodes$push(list(
     output_id = out$id,
     grad_fn   = grad_fn,
     inputs    = .ag_checkpoint_named(inputs),
     op        = NULL
-  )))
+  ))
   out
 }
 
@@ -193,13 +193,13 @@ ag_checkpoint <- function(fn, ...) {
 # what is NOT used -- with_grad_tape(), which would reset the ggml context and
 # invalidate the gradients already computed (see the file header).
 .ag_checkpoint_replay <- function(fn, inputs, out, grad_out, rng_state) {
-  outer_nodes   <- .ag_tape$nodes
+  outer_nodes   <- .ag_tape$nodes$get()
   outer_enabled <- .ag_tape$enabled
   outer_rng     <- if (exists(".Random.seed", envir = globalenv(), inherits = FALSE))
                      get(".Random.seed", envir = globalenv(), inherits = FALSE) else NULL
 
   on.exit({
-    .ag_tape$nodes   <- outer_nodes
+    .ag_tape$nodes$set(outer_nodes)
     .ag_tape$enabled <- outer_enabled
     if (!is.null(outer_rng))
       assign(".Random.seed", outer_rng, envir = globalenv())
@@ -226,10 +226,10 @@ ag_checkpoint <- function(fn, ...) {
   gen_before   <- .ag_device_state$ctx_gen
   p_gen_before <- .ag_device_state$p_ctx_gen
 
-  .ag_tape$nodes   <- list()
+  .ag_tape$nodes$reset()
   .ag_tape$enabled <- TRUE
   redone <- do.call(fn, inputs)
-  seg_nodes <- .ag_tape$nodes
+  seg_nodes <- .ag_tape$nodes$get()
 
   if (!identical(gen_before, .ag_device_state$ctx_gen) ||
       !identical(p_gen_before, .ag_device_state$p_ctx_gen))

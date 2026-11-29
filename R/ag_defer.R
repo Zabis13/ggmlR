@@ -42,12 +42,55 @@
 # Queue state. Kept in its own environment rather than in .ag_device_state so a
 # residency reset cannot half-clear it: the reset frees buffers, and the queue
 # has to be dropped as a unit when that happens.
+# Append-only list with amortised O(1) push. The queue grows by one root per
+# recorded op, so `x <- c(x, list(v))` copied the whole queue every time: O(n^2)
+# per recording, the c() that dominated the growth of LSTM recording time with T
+# under Rprof. Assigning into an environment field (`e$x[[k]] <- v`) copies too,
+# even with spare capacity; only a closure's own variable (`x[[n]] <<- v`) is
+# modified in place.
+.ag_queue <- function() {
+  x <- vector("list", 64L)
+  n <- 0L
+  list(
+    push = function(v) {
+      n <<- n + 1L
+      if (n > length(x)) length(x) <<- 2L * length(x)
+      x[[n]] <<- v
+      invisible(NULL)
+    },
+    push_many = function(vs) {
+      k <- length(vs)
+      if (!k) return(invisible(NULL))
+      m <- n + k
+      if (m > length(x)) length(x) <<- max(2L * length(x), m)
+      x[(n + 1L):m] <<- vs
+      n <<- m
+      invisible(NULL)
+    },
+    get   = function() x[seq_len(n)],
+    len   = function() n,
+    # Replace the contents with a list (restoring a saved get()).
+    set   = function(vs) {
+      k <- length(vs)
+      x <<- vector("list", max(64L, 2L * k))
+      if (k) x[seq_len(k)] <<- vs
+      n <<- k
+      invisible(NULL)
+    },
+    reset = function() {
+      x <<- vector("list", 64L)
+      n <<- 0L
+      invisible(NULL)
+    }
+  )
+}
+
 .ag_defer <- new.env(parent = emptyenv())
-.ag_defer$nodes    <- list()   # roots to expand into the graph, in build order
-.ag_defer$uploads  <- list()   # list(ptr=, val=) filled after the flush
+.ag_defer$nodes    <- .ag_queue()  # roots to expand into the graph, in build order
+.ag_defer$uploads  <- .ag_queue()  # list(ptr=, val=) filled after the flush
 .ag_defer$enabled  <- NULL     # NULL = consult the environment variable
 .ag_defer$depth    <- 0L       # >0 while draining; blocks re-entry
-.ag_defer$labels   <- character()  # one per queued root: the ag_* call that queued it
+.ag_defer$labels   <- .ag_queue()  # one per queued root: the ag_* call that queued it
 .ag_defer$check    <- NULL     # NULL = consult GGMLR_AG_GRAPH_CHECK; TRUE = run each op as queued
 # Completed drains. A pending handle records the epoch it was queued in; once a
 # drain of that queue SUCCEEDS the epoch moves on and the handle counts as
@@ -216,10 +259,9 @@ ag_local_mode <- function(graph = NULL, matmul_precision = NULL, envir = parent.
 # Returns nothing: the caller wraps `node` in a pending handle itself, because
 # only it knows the output shape.
 .ag_defer_push <- function(node, uploads) {
-  .ag_defer$nodes <- c(.ag_defer$nodes, list(node))
-  .ag_defer$labels <- c(.ag_defer$labels, .ag_defer_label())
-  if (length(uploads))
-    .ag_defer$uploads <- c(.ag_defer$uploads, uploads)
+  .ag_defer$nodes$push(node)
+  .ag_defer$labels$push(.ag_defer_label())
+  .ag_defer$uploads$push_many(uploads)
   # Check mode: run at once, so a failure surfaces at the call that caused it
   # instead of at the next read (debugging only -- it gives up the fusion).
   if (.ag_defer_check_enabled()) .ag_defer_drain()
@@ -258,14 +300,16 @@ ag_local_mode <- function(graph = NULL, matmul_precision = NULL, envir = parent.
 # root is silently skipped rather than reported.
 .ag_defer_push_many <- function(nodes, uploads = list()) {
   if (!length(nodes)) return(invisible(NULL))
-  .ag_defer$nodes <- c(.ag_defer$nodes, nodes)
-  .ag_defer$labels <- c(.ag_defer$labels, rep("backward()", length(nodes)))
-  if (length(uploads))
-    .ag_defer$uploads <- c(.ag_defer$uploads, uploads)
+  .ag_defer$nodes$push_many(nodes)
+  .ag_defer$labels$push_many(as.list(rep("backward()", length(nodes))))
+  .ag_defer$uploads$push_many(uploads)
   invisible(NULL)
 }
 
-.ag_defer_len <- function() length(.ag_defer$nodes)
+.ag_defer_len <- function() .ag_defer$nodes$len()
+
+# The queued labels as a character vector (character() when empty).
+.ag_defer_labels <- function() as.character(unlist(.ag_defer$labels$get(), use.names = FALSE))
 
 # Run `expr` with deferral suppressed, draining anything already queued first.
 #
@@ -302,9 +346,9 @@ ag_local_mode <- function(graph = NULL, matmul_precision = NULL, envir = parent.
 # Drop the queue without computing it. Called when the pass pool is freed: the
 # nodes queued against it are gone, and running them would touch freed memory.
 .ag_defer_discard <- function() {
-  .ag_defer$nodes   <- list()
-  .ag_defer$uploads <- list()
-  .ag_defer$labels  <- character()
+  .ag_defer$nodes$reset()
+  .ag_defer$uploads$reset()
+  .ag_defer$labels$reset()
   invisible(NULL)
 }
 
@@ -319,7 +363,7 @@ ag_local_mode <- function(graph = NULL, matmul_precision = NULL, envir = parent.
 # and an unreachable node that is not expanded is silently not computed, which
 # would surface as a stale intermediate rather than as an error.
 .ag_defer_drain <- function() {
-  if (!length(.ag_defer$nodes)) return(invisible(FALSE))
+  if (!.ag_defer$nodes$len()) return(invisible(FALSE))
 
   # Re-entry guard. The drain itself calls nothing that reads a handle, but a
   # future edit might, and recursing here would compute the same graph twice
@@ -331,9 +375,9 @@ ag_local_mode <- function(graph = NULL, matmul_precision = NULL, envir = parent.
   # (R/ag_buffer.R).
   on.exit(.ag_buffer_reap(), add = TRUE)
 
-  nodes   <- .ag_defer$nodes
-  uploads <- .ag_defer$uploads
-  labels  <- .ag_defer$labels
+  nodes   <- .ag_defer$nodes$get()
+  uploads <- .ag_defer$uploads$get()
+  labels  <- .ag_defer_labels()
   # Cleared BEFORE the work, not after: if the compute below fails, the queue
   # must not be retried against a context that is now in an unknown state. The
   # pending handles then error on read (their buffer holds nothing), which is

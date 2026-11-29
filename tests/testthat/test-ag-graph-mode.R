@@ -128,14 +128,14 @@ test_that("check mode runs each queued op at once and labels the queue", {
 
   ggmlR:::ag_launch_count(reset = TRUE)
   y <- ag_relu(ag_add(x, x))
-  expect_identical(ggmlR:::.ag_defer$labels, c("ag_add", "ag_relu"))   # queued, labelled
+  expect_identical(ggmlR:::.ag_defer_labels(), c("ag_add", "ag_relu"))   # queued, labelled
   invisible(as_m(y))
   fused <- launches()
 
   ag_graph_mode(TRUE, check = TRUE)
   ggmlR:::ag_launch_count(reset = TRUE)
   y <- ag_relu(ag_add(x, x))
-  expect_length(ggmlR:::.ag_defer$labels, 0L)                          # ran already
+  expect_length(ggmlR:::.ag_defer_labels(), 0L)                          # ran already
   invisible(as_m(y))
   expect_gt(launches(), fused)
 })

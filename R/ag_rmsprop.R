@@ -107,7 +107,7 @@ optimizer_rmsprop <- function(params, lr = 0.01, alpha = 0.99, eps = 1e-8,
   env$zero_grad <- function() {
     for (i in seq_along(env$params)) env$params[[i]]$grad <- NULL
     .ag_forget_pending_grads()
-    .ag_tape$nodes <- list()
+    .ag_tape$nodes$reset()
   }
 
   env$state <- function() .ag_opt_state(env, "rmsprop", .ag_rmsprop_slots(env),

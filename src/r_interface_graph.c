@@ -308,6 +308,40 @@ SEXP R_ggml_graph_count_reachable(SEXP roots) {
     return ScalarReal((double) n);
 }
 
+// Compare the recursive (upstream reference) and the iterative graph traversal
+// on the same roots (src/ggml-graph.c, ggmlr_graph_visit_selfcheck; the
+// iterative one is a DIVERGENCE from upstream). Used by the heavy test
+// tests/testthat/test-graph-visit-iterative.R. `compute`
+// is one logical per root (FALSE = ggml_build_forward_order), `order` the
+// cgraph eval order (0 left-to-right, 1 right-to-left). The context must hold
+// three graphs of `size`. Returns "ok nodes=N leafs=L" or the first difference.
+extern int ggmlr_graph_visit_selfcheck(struct ggml_context * ctx, struct ggml_tensor ** roots,
+                                       const int * compute, int n_roots, int order, size_t size,
+                                       char * msg, size_t msg_len, int * n_nodes, int * n_leafs);
+
+SEXP R_ggml_graph_visit_selfcheck(SEXP ctx_ptr, SEXP roots, SEXP compute, SEXP order, SEXP size_sexp) {
+    struct ggml_context * ctx = (struct ggml_context *) R_ExternalPtrAddr(ctx_ptr);
+    if (ctx == NULL) error("Invalid context pointer");
+    if (!isNewList(roots) || XLENGTH(roots) < 1) error("roots must be a non-empty list of tensor pointers");
+    int nr = (int) XLENGTH(roots);
+    if (!isLogical(compute) || XLENGTH(compute) != nr) error("compute must be one logical per root");
+    double size = asReal(size_sexp);
+    if (!(size >= 1)) error("graph size must be >= 1");
+    struct ggml_tensor ** rt = (struct ggml_tensor **) R_alloc((size_t) nr, sizeof(*rt));
+    for (int i = 0; i < nr; i++) {
+        rt[i] = (struct ggml_tensor *) R_ExternalPtrAddr(VECTOR_ELT(roots, i));
+        if (rt[i] == NULL) error("root %d is a NULL tensor pointer", i + 1);
+    }
+    char msg[256];
+    int n_nodes = 0, n_leafs = 0;
+    int rc = ggmlr_graph_visit_selfcheck(ctx, rt, LOGICAL(compute), nr, asInteger(order),
+                                         (size_t) size, msg, sizeof(msg), &n_nodes, &n_leafs);
+    char out[320];
+    if (rc == 0) snprintf(out, sizeof(out), "ok nodes=%d leafs=%d", n_nodes, n_leafs);
+    else         snprintf(out, sizeof(out), "MISMATCH: %s", msg);
+    return mkString(out);
+}
+
 // Bytes a graph of `size` nodes takes in its context (no gradients).
 SEXP R_ggml_graph_overhead_custom(SEXP size_sexp, SEXP grads_sexp) {
     double size = asReal(size_sexp);

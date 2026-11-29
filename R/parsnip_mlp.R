@@ -190,6 +190,8 @@ make_mlp_ggml <- function() {
 #' @param optimizer One of `"adam"`, `"sgd"`.
 #' @param backend One of `"auto"`, `"cpu"`, `"vulkan"`.
 #' @param seed Optional integer RNG seed for reproducible weight init / training.
+#' @param weight_decay Decoupled weight decay passed to [ggml_compile()]
+#'   (0 = none; the `penalty` of the linear-model engines).
 #' @param ... Unused.
 #' @return A fitted `ggmlr_parsnip_model` object.
 #' @keywords internal
@@ -207,6 +209,7 @@ ggmlr_parsnip_fit_classif <- function(x, y,
                                       optimizer = "adam",
                                       backend = "auto",
                                       seed = NULL,
+                                      weight_decay = 0,
                                       ...) {
   ggml_set_seed(seed)
 
@@ -237,7 +240,8 @@ ggmlr_parsnip_fit_classif <- function(x, y,
   model <- ggml_compile(model,
                         optimizer = optimizer,
                         loss      = "categorical_crossentropy",
-                        backend   = backend)
+                        backend   = backend,
+                        weight_decay = weight_decay)
 
   fit_time <- system.time(
     model <- ggml_fit(
@@ -287,6 +291,7 @@ ggmlr_parsnip_fit_regr <- function(x, y,
                                    optimizer = "adam",
                                    backend = "auto",
                                    seed = NULL,
+                                   weight_decay = 0,
                                    ...) {
   ggml_set_seed(seed)
 
@@ -310,7 +315,8 @@ ggmlr_parsnip_fit_regr <- function(x, y,
   model <- ggml_compile(model,
                         optimizer = optimizer,
                         loss      = "mse",
-                        backend   = backend)
+                        backend   = backend,
+                        weight_decay = weight_decay)
 
   y_mat <- matrix(as.double(y), ncol = 1L)
 

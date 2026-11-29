@@ -542,7 +542,7 @@ ag_capture_set <- function(f, max_grad_norm) {
   .ag_defer$check <- FALSE              # check mode drains per op = a launch
   prev_xfer  <- list(enabled = .ag_xfer$enabled, counts = .ag_xfer$counts)
   prev_launch <- .ag_launch$by_site
-  prev_tape  <- list(enabled = .ag_tape$enabled, nodes = .ag_tape$nodes)
+  prev_tape  <- list(enabled = .ag_tape$enabled, nodes = .ag_tape$nodes$get())
   prev_bwd   <- list(enabled = .ag_bwd$enabled, resident = .ag_bwd$resident)
   cap_ctxs <- NULL; cap_bufs <- NULL; ctx_graph <- NULL; ctx_graph_opt <- NULL
   ok <- FALSE
@@ -553,7 +553,7 @@ ag_capture_set <- function(f, max_grad_norm) {
       # computed: no $grad and no rescue at the next tape reset may keep them.
       opt$zero_grad()
       for (p in params) p$grad <- NULL
-      .ag_tape$enabled <- prev_tape$enabled; .ag_tape$nodes <- prev_tape$nodes
+      .ag_tape$enabled <- prev_tape$enabled; .ag_tape$nodes$set(prev_tape$nodes)
       .ag_bwd$enabled <- prev_bwd$enabled; .ag_bwd$resident <- prev_bwd$resident
     }
     cap_ctxs <- st[[slots$ctxs]]; cap_bufs <- st[[slots$bufs]]
@@ -613,7 +613,7 @@ ag_capture_set <- function(f, max_grad_norm) {
   if (!is.null(opt)) {
     # The tape without with_grad_tape(): its pass-pool reset would free the
     # recording's own contexts, which are the pass slots right now.
-    .ag_tape$enabled <- TRUE; .ag_tape$nodes <- list()
+    .ag_tape$enabled <- TRUE; .ag_tape$nodes$reset()
     .ag_bwd$enabled <- TRUE; .ag_bwd$resident <- TRUE
   }
 
@@ -744,7 +744,7 @@ ag_capture_set <- function(f, max_grad_norm) {
   graph_opt <- NULL
   if (!is.null(opt)) {
     # The constants the guard let through (the backward seed), uploaded once.
-    for (u in .ag_defer$uploads) .ag_xfer_up(u$ptr, u$val, "capture constants")
+    for (u in .ag_defer$uploads$get()) .ag_xfer_up(u$ptr, u$val, "capture constants")
 
     # The Adam step as its own graph over leaf aliases of the gradients, built
     # after the flush (an alias needs its source's memory). Each step node is a
@@ -805,11 +805,11 @@ ag_capture_set <- function(f, max_grad_norm) {
   }
   # Data-independent constants (the backward seed) are allowed: the recording
   # uploads them once, and every replay rightly reuses them.
-  n_up <- sum(!vapply(.ag_defer$uploads, function(u) isTRUE(u$const), logical(1)))
+  n_up <- sum(!vapply(.ag_defer$uploads$get(), function(u) isTRUE(u$const), logical(1)))
   if (n_up)
     bad <- c(bad, sprintf("upload of %d host value(s) queued by: %s",
                           n_up,
-                          paste(unique(.ag_defer$labels), collapse = ", ")))
+                          paste(unique(.ag_defer_labels()), collapse = ", ")))
   l <- unlist(.ag_launch$by_site)
   if (length(l))
     bad <- c(bad, sprintf("eager launch '%s' x%d", names(l), as.integer(l)))

@@ -105,7 +105,7 @@ ag_attention_core <- function(d_model, n_heads, seq_len_) {
         invisible(ag_mse_loss(out, ag_tensor(matrix(0, nrow(ggmlR:::.ag_data(out)),
                                                     ncol(ggmlR:::.ag_data(out))))))
       })
-      length(ggmlR:::.ag_tape$nodes)
+      ggmlR:::.ag_tape$nodes$len()
     })
 }
 

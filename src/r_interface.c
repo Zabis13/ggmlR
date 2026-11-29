@@ -859,6 +859,7 @@ SEXP R_ggml_step(SEXP ctx_ptr, SEXP a_ptr);
 SEXP R_ggml_build_forward_expand(SEXP ctx_ptr, SEXP tensor_ptr);
 SEXP R_ggml_build_forward_expand_grads(SEXP ctx_ptr, SEXP tensor_ptr, SEXP graph_size);
 SEXP R_ggml_graph_count_reachable(SEXP roots);
+SEXP R_ggml_graph_visit_selfcheck(SEXP ctx_ptr, SEXP roots, SEXP compute, SEXP order, SEXP size);
 SEXP R_ggml_graph_overhead_custom(SEXP size, SEXP grads);
 SEXP R_ggml_build_forward_expand_sized(SEXP ctx_ptr, SEXP tensor_ptr, SEXP size);
 SEXP R_ggml_graph_expand(SEXP graph_ptr, SEXP tensor_ptr);
@@ -1457,6 +1458,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"R_ggml_build_forward_expand", (DL_FUNC) &R_ggml_build_forward_expand, 2},
     {"R_ggml_build_forward_expand_grads", (DL_FUNC) &R_ggml_build_forward_expand_grads, 3},
     {"R_ggml_graph_count_reachable", (DL_FUNC) &R_ggml_graph_count_reachable, 1},
+    {"R_ggml_graph_visit_selfcheck", (DL_FUNC) &R_ggml_graph_visit_selfcheck, 5},
     {"R_ggml_graph_overhead_custom", (DL_FUNC) &R_ggml_graph_overhead_custom, 2},
     {"R_ggml_build_forward_expand_sized", (DL_FUNC) &R_ggml_build_forward_expand_sized, 3},
     {"R_ggml_graph_expand",         (DL_FUNC) &R_ggml_graph_expand,         2},

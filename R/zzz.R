@@ -53,6 +53,12 @@ utils::globalVariables(c("object", "new_data", "self", "super", "private"))
              message("ggmlR: could not register parsnip engine (",
                      conditionMessage(e), ")")
            })
+  # Separately, so a failure in one does not leave the other unregistered.
+  tryCatch(make_linear_ggml(),
+           error = function(e) {
+             message("ggmlR: could not register the parsnip linear-model engines (",
+                     conditionMessage(e), ")")
+           })
   invisible(TRUE)
 }
 
