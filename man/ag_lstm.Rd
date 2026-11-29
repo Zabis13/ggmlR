@@ -7,7 +7,7 @@
 \usage{
 ag_lstm(input_size, hidden_size, init = c("rl", "torch"))
 
-ag_gru(input_size, hidden_size, init = c("rl", "torch"))
+ag_gru(input_size, hidden_size, init = c("rl", "torch"), reset_after = TRUE)
 }
 \arguments{
 \item{input_size}{Number of input features.}
@@ -15,6 +15,10 @@ ag_gru(input_size, hidden_size, init = c("rl", "torch"))
 \item{hidden_size}{Size of the state.}
 
 \item{init}{\code{"rl"} or \code{"torch"}, see Details.}
+
+\item{reset_after}{GRU only: \code{TRUE} (default, PyTorch / cuDNN) applies
+the reset gate after the recurrent product, \code{FALSE} before it; see
+Details.}
 }
 \value{
 An \code{ag_lstm} / \code{ag_gru} environment with

@@ -7,11 +7,14 @@
 ag_from_nn(model)
 }
 \arguments{
-\item{model}{A model from \code{\link{ggml_model_sequential}}.}
+\item{model}{A model from \code{\link{ggml_model_sequential}} or
+\code{\link{ggml_model}}.}
 }
 \value{
-An \code{\link{ag_sequential}} in training mode; call
-  \code{\link{ag_eval}} on it to compare with \code{ggml_predict()}.
+For a sequential model, an \code{\link{ag_sequential}}; for a
+  functional model, an \code{ag_graph_from_nn} module with
+  \code{forward(x)} and \code{parameters()}. Either is in training mode;
+  call \code{\link{ag_eval}} on it to compare with \code{ggml_predict()}.
 }
 \description{
 Builds an \code{\link{ag_sequential}} whose modules compute what the layers
@@ -25,7 +28,10 @@ pass \code{t(x)} where \code{ggml_fit()} / \code{ggml_predict()} take
 \code{x}. For a convolutional model each column is one sample flattened in
 ggml order (W fastest, then H, then C): for \code{x} given to
 \code{ggml_predict()} as an array \code{[N, H, W, C]}, that is
-\code{matrix(aperm(x, c(3, 2, 4, 1)), ncol = N)}.
+\code{matrix(aperm(x, c(3, 2, 4, 1)), ncol = N)}. A sequence (input of a
+\code{conv_1d} model, \code{c(L, C)}) is flattened with \code{C} fastest:
+for an array \code{[N, L, C]} that is
+\code{matrix(aperm(x, c(3, 2, 1)), ncol = N)}.
 
 \strong{Weights.} A model that has weights -- they are created by the first
 \code{ggml_fit()}, \code{ggml_evaluate()} or \code{ggml_predict()}, not by
@@ -45,10 +51,30 @@ Either way the first layer must declare \code{input_shape}. Layers built with
     and strides.}
   \item{global_max_pooling_2d, global_average_pooling_2d}{\code{ag_max_pool2d}
     / \code{\link{ag_avg_pool2d}} over the whole image, giving \code{[C, N]}.}
-  \item{batch_norm}{\code{\link{ag_batch_norm}} on a feature vector only.
-    The running statistics are copied; \code{nn_*} calibrates them after
-    fitting, \code{ag_*} then updates them by moving average
-    (\code{momentum} 0.1) while training.}
+  \item{conv_1d}{\code{\link{ag_conv2d_layer}} on a one-row image, with the
+    axes permuted around it so the sequence keeps the \code{nn_*} layout
+    (see Input layout); \code{"valid"} or \code{"same"} padding.}
+  \item{embedding}{\code{\link{ag_embedding}}, as the first layer only. The
+    input is the 0-based index matrix \code{t(x)}, \code{[seq_len, N]}; the
+    output is \code{[dim * seq_len, N]}, \code{dim} fastest.}
+  \item{lstm}{\code{\link{ag_lstm}} (same gate order; the single
+    \code{nn_*} bias goes to \code{bias_ih}, \code{bias_hh} is zero), tanh /
+    sigmoid activations only, zero initial state. The input
+    \code{c(seq_len, input_size)} is one column with \code{input_size}
+    fastest; the output is the last \code{h} \code{[units, N]}, or with
+    \code{return_sequences = TRUE} every \code{h}, \code{[units * seq_len, N]}.}
+  \item{gru}{\code{\link{ag_gru}} with \code{reset_after = FALSE}, the
+    \code{nn_*} formula (reset before the recurrent product). The gate
+    blocks are reordered from \code{nn_*}'s (z, r), n to (r, z, n) and the
+    z rows change sign, since \code{nn_*} keeps \eqn{z} where \code{ag_gru}
+    keeps \eqn{1 - z}; the bias goes to \code{bias_ih}. Activations, input
+    and output as for lstm.}
+  \item{batch_norm}{\code{\link{ag_batch_norm}} per channel: the feature of
+    a vector, the last axis of a \code{c(L, C)} sequence, \code{C} of a
+    \code{c(H, W, C)} image, with statistics pooled over every position (as
+    \code{nn_*} does). The running statistics are copied; \code{nn_*}
+    calibrates them after fitting, \code{ag_*} then updates them by moving
+    average (\code{momentum} 0.1) while training.}
   \item{layer_norm, rms_norm}{\code{\link{ag_layer_norm}},
     \code{\link{ag_rms_norm}}, on a feature vector only.}
   \item{dropout}{\code{\link{ag_dropout}} with the same \code{rate} (the
@@ -58,9 +84,21 @@ Either way the first layer must declare \code{input_shape}. Layers built with
     both are the identity.}
 }
 Activations: \code{relu}, \code{sigmoid}, \code{tanh}, \code{silu}, and
-\code{softmax} after a dense layer. Anything else -- conv_1d,
-embedding, lstm, gru, permute, batch_norm after a convolution, other
-activations -- is an error naming the layer.
+\code{softmax} after a dense layer. Anything else -- permute,
+an embedding past the first layer, layer_norm / rms_norm on a sequence,
+other activations -- is an error naming the layer.
+
+\strong{Functional models} (\code{\link{ggml_model}}): one input and one
+output for now. The nodes become one module whose \code{forward(x)} runs
+them in topological order, each node once however many nodes read it.
+Layer nodes convert as the layers above; merges are \code{add} (inputs of
+equal shape, checked at conversion) and \code{concatenate} of feature
+vectors, in the order the node lists its inputs. A layer applied at several
+nodes with \code{\link{ggml_apply}} becomes one set of \code{ag_*} modules,
+so its weights stay shared and \code{parameters()} lists them once; a
+shared batch_norm then updates its running statistics at every node it is
+applied at, in training. Errors name the node by name and id. There is no
+way back: \code{\link{nn_from_ag}} builds sequential models only.
 }
 \examples{
 \donttest{

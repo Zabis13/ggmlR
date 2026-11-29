@@ -223,7 +223,8 @@ test_that("grid tuning over the whole dials activation grid fits every value", {
   # that train; plain dials::activation() would offer 23.
   ps <- hardhat::extract_parameter_set_dials(spec)
   act_values <- ps$object[[which(ps$id == "activation")]]$values
-  expect_setequal(act_values, c("relu", "sigmoid", "tanh", "silu", "gelu"))
+  expect_setequal(act_values, c("relu", "sigmoid", "tanh", "silu", "gelu",
+                                "hardsigmoid", "hardswish"))
 
   # the grid tune itself would build from the parameter set: every value.
   # Any engine error (e.g. "Unknown activation") fails the test here.

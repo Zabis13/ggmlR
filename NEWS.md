@@ -1,3 +1,8 @@
+# ggmlR 0.9.2
+
+* `ag_from_nn()` converts more layers (`conv_1d`, `embedding`, `lstm`, `gru`, `batch_norm` after a convolution); `nn_from_ag()` converts back.
+* `ag_from_nn()` now converts functional models (`ggml_model()`): one input and one output, `add` / `concatenate` merges, shared layers kept shared.
+
 # ggmlR 0.9.1
 
 * `ag_from_nn()` turns a sequential `nn_*` model into `ag_*` modules, so `nn_*` and `ag_*` layers can be combined in one model.

@@ -7,7 +7,12 @@
 \usage{
 ag_lstm_cell(input_size, hidden_size, init = c("rl", "torch"))
 
-ag_gru_cell(input_size, hidden_size, init = c("rl", "torch"))
+ag_gru_cell(
+  input_size,
+  hidden_size,
+  init = c("rl", "torch"),
+  reset_after = TRUE
+)
 }
 \arguments{
 \item{input_size}{Number of input features.}
@@ -15,6 +20,10 @@ ag_gru_cell(input_size, hidden_size, init = c("rl", "torch"))
 \item{hidden_size}{Size of the state.}
 
 \item{init}{\code{"rl"} or \code{"torch"}, see Details.}
+
+\item{reset_after}{GRU only: \code{TRUE} (default, PyTorch / cuDNN) applies
+the reset gate after the recurrent product, \code{FALSE} before it; see
+Details.}
 }
 \value{
 An \code{ag_lstm_cell} / \code{ag_gru_cell} environment with
@@ -43,6 +52,10 @@ package) by copying \code{weight_ih_l0}, \code{weight_hh_l0},
   \item GRU, gates \code{r, z, n} (\code{[3 hidden, in]}):
     \eqn{n = \tanh(W_{in} x + b_{in} + r (W_{hn} h + b_{hn}))},
     \eqn{h' = (1 - z) n + z h}. The two biases are not interchangeable here.
+    With \code{reset_after = FALSE} the reset comes before the recurrent
+    product instead: \eqn{n = \tanh(W_{in} x + b_{in} + W_{hn} (r h) + b_{hn})}
+    (Keras \code{reset_after = FALSE}, ONNX \code{linear_before_reset = 0}),
+    the same weights and gate order otherwise.
 }
 
 \code{init}:

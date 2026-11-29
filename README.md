@@ -968,7 +968,7 @@ Same model on an **8× Tesla V100-32GB** host (2× Xeon E5-2698 v4, 256 GB RAM),
 | Attention | `ag_multihead_attention`, `ag_flash_attention` (all heads in one fused op) |
 | Loss | `ag_mse_loss`, `ag_cross_entropy_loss`, `ag_softmax_cross_entropy_loss`, `ag_huber_loss`, `ag_smooth_l1_loss` |
 | Layers | `ag_linear`, `ag_conv2d_layer`, `ag_conv_transpose2d_layer`, `ag_lstm`, `ag_gru` (and `ag_lstm_cell`, `ag_gru_cell`), `ag_batch_norm`, `ag_layer_norm`, `ag_rms_norm`, `ag_dropout`, `ag_embedding` |
-| Containers | `ag_sequential`, `ag_from_nn` (a Sequential `nn_*` model as `ag_*` modules — see below) |
+| Containers | `ag_sequential`, `ag_from_nn` / `nn_from_ag` (a Sequential `nn_*` model as `ag_*` modules and back — see below) |
 | Convolution | `ag_conv2d`, `ag_conv_transpose2d` (see [Reinforcement learning building blocks](#reinforcement-learning-building-blocks)) |
 | Optimizers | `optimizer_sgd`, `optimizer_adam`, `optimizer_adamw`, `optimizer_rmsprop` |
 | Reinforcement learning | `ag_gae`, `ag_discounted_returns`, `ag_nstep_targets`, `ag_entropy`, `ag_normal_log_prob`, `ag_normal_entropy`, `ag_soft_update`, `ag_hard_update`, `ag_replay_buffer`, `ag_per_sampler` (see [Reinforcement learning building blocks](#reinforcement-learning-building-blocks)) |
@@ -999,11 +999,29 @@ net <- ag_sequential(ag_from_nn(m), ag_linear(64L, 10L))   # nn trunk + ag head
 
 `ag_*` tensors are `[features, batch]`: pass `t(x)` where `ggml_fit()` takes
 `x`; an image is one column in ggml order (W fastest, then H, then C), i.e.
-`matrix(aperm(x, c(3, 2, 4, 1)), ncol = N)` for `x` given as `[N, H, W, C]`.
-Converted: dense, conv_2d, max / global pooling, flatten, reshape, batch /
-layer / RMS norm on feature vectors, dropout; anything else (conv_1d,
-embedding, lstm / gru, batch norm after a convolution, functional models) is an
-error naming the layer.
+`matrix(aperm(x, c(3, 2, 4, 1)), ncol = N)` for `x` given as `[N, H, W, C]`;
+a sequence (`conv_1d` input `[N, L, C]`) is one column with C fastest:
+`matrix(aperm(x, c(3, 2, 1)), ncol = N)`; an embedding takes the index matrix
+`t(x)`.
+Converted: dense, conv_1d, conv_2d, max / global pooling, flatten, reshape,
+embedding (first layer), lstm, gru (as `ag_gru(reset_after = FALSE)`, the
+`nn_*` formula), batch norm (feature vectors and per channel after a
+convolution), layer / RMS norm on feature vectors, dropout; anything else
+(functional models) is an error naming the layer.
+
+The way back is `nn_from_ag()`: an `ag_sequential` becomes a
+`ggml_model_sequential()` model with the weights (and batch-norm statistics)
+copied, ready for `ggml_compile()` and `ggml_predict()` / `ggml_fit()`. It maps
+`ag_linear`, `ag_conv2d_layer`, the norms, `ag_dropout` and every module
+`ag_from_nn()` makes; anything else — including bare `ag_lstm` / `ag_gru` /
+`ag_embedding`, whose input is not one column per sample, and a GRU with
+`reset_after = TRUE` — is an error naming the module by its path.
+
+```r
+m2 <- nn_from_ag(net_trained_with_ag)          # ag -> nn, weights copied
+m2 <- ggml_compile(m2, optimizer = "adam", loss = "mse")
+p  <- ggml_predict(m2, x)
+```
 
 ### Fused attention
 

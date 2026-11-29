@@ -23,6 +23,16 @@ test_that("ag_sequential: forward shape correct", {
   expect_equal(dim(out$data), c(3L, 16L))
 })
 
+test_that("ag_sequential: a single ag_linear is a layer, a single list is unwrapped", {
+  one <- ag_sequential(ag_linear(4L, 3L))
+  expect_length(one$layers, 1L)
+  expect_length(one$parameters(), 2L)
+  out <- one$forward(ag_tensor(matrix(runif(4 * 5), 4, 5)))
+  expect_equal(dim(out$data), c(3L, 5L))
+  lst <- ag_sequential(list(ag_linear(4L, 3L), ag_linear(3L, 2L)))
+  expect_length(lst$layers, 2L)
+})
+
 test_that("ag_sequential: parameters() collects all params", {
   model <- ag_sequential(
     ag_linear(4L, 8L),

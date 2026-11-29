@@ -3809,9 +3809,9 @@ ggml_predict.ggml_functional_model <- function(model, x, batch_size = 32L,
     dim(x)[1L]
   }
 
-  if (n_samples_orig < batch_size) {
-    stop("Not enough samples (", n_samples_orig, ") for batch_size=", batch_size)
-  }
+  # Fewer samples than a batch: one batch of all of them (the sequential
+  # predict computes a short batch too), not an error.
+  if (n_samples_orig < batch_size) batch_size <- as.integer(n_samples_orig)
 
   # Pad to batch boundary
   remainder <- n_samples_orig %% batch_size

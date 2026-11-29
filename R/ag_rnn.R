@@ -22,6 +22,10 @@
 #'   \item GRU, gates \code{r, z, n} (\code{[3 hidden, in]}):
 #'     \eqn{n = \tanh(W_{in} x + b_{in} + r (W_{hn} h + b_{hn}))},
 #'     \eqn{h' = (1 - z) n + z h}. The two biases are not interchangeable here.
+#'     With \code{reset_after = FALSE} the reset comes before the recurrent
+#'     product instead: \eqn{n = \tanh(W_{in} x + b_{in} + W_{hn} (r h) + b_{hn})}
+#'     (Keras \code{reset_after = FALSE}, ONNX \code{linear_before_reset = 0}),
+#'     the same weights and gate order otherwise.
 #' }
 #'
 #' \code{init}:
@@ -50,6 +54,9 @@
 #' @param input_size Number of input features.
 #' @param hidden_size Size of the state.
 #' @param init \code{"rl"} or \code{"torch"}, see Details.
+#' @param reset_after GRU only: \code{TRUE} (default, PyTorch / cuDNN) applies
+#'   the reset gate after the recurrent product, \code{FALSE} before it; see
+#'   Details.
 #' @return An \code{ag_lstm_cell} / \code{ag_gru_cell} environment with
 #'   \code{forward(x, state = NULL, starts = NULL)} returning the new state
 #'   (\code{state = NULL}: zeros; \code{starts}: length-B 0/1 or logical),
@@ -72,8 +79,9 @@ ag_lstm_cell <- function(input_size, hidden_size, init = c("rl", "torch")) {
 
 #' @rdname ag_lstm_cell
 #' @export
-ag_gru_cell <- function(input_size, hidden_size, init = c("rl", "torch")) {
-  .ag_rnn_cell("gru", input_size, hidden_size, match.arg(init))
+ag_gru_cell <- function(input_size, hidden_size, init = c("rl", "torch"),
+                        reset_after = TRUE) {
+  .ag_rnn_cell("gru", input_size, hidden_size, match.arg(init), reset_after)
 }
 
 #' LSTM and GRU over a sequence
@@ -107,15 +115,18 @@ ag_lstm <- function(input_size, hidden_size, init = c("rl", "torch")) {
 
 #' @rdname ag_lstm
 #' @export
-ag_gru <- function(input_size, hidden_size, init = c("rl", "torch")) {
-  .ag_rnn_layer(ag_gru_cell(input_size, hidden_size, match.arg(init)))
+ag_gru <- function(input_size, hidden_size, init = c("rl", "torch"),
+                   reset_after = TRUE) {
+  .ag_rnn_layer(ag_gru_cell(input_size, hidden_size, match.arg(init), reset_after))
 }
 
-.ag_rnn_cell <- function(kind, input_size, hidden_size, init) {
+.ag_rnn_cell <- function(kind, input_size, hidden_size, init, reset_after = TRUE) {
   ok <- function(v) is.numeric(v) && length(v) == 1L && !is.na(v) && v >= 1 && v == round(v)
   if (!ok(input_size) || !ok(hidden_size))
     stop(sprintf("ag_%s_cell: input_size and hidden_size must be positive whole numbers", kind),
          call. = FALSE)
+  if (!is.logical(reset_after) || length(reset_after) != 1L || is.na(reset_after))
+    stop(sprintf("ag_%s_cell: reset_after must be TRUE or FALSE", kind), call. = FALSE)
   inp <- as.integer(input_size); H <- as.integer(hidden_size)
   G <- if (kind == "lstm") 4L else 3L
   w <- .ag_rnn_init(init, kind, G, H, inp)
@@ -125,6 +136,7 @@ ag_gru <- function(input_size, hidden_size, init = c("rl", "torch")) {
   env$input_size  <- inp
   env$hidden_size <- H
   env$init        <- init
+  if (kind == "gru") env$reset_after <- reset_after
   env$training    <- TRUE
   env$weight_ih <- ag_param(w$weight_ih)
   env$weight_hh <- ag_param(w$weight_hh)
@@ -264,6 +276,20 @@ ag_gru <- function(input_size, hidden_size, init = c("rl", "torch")) {
 
 .ag_gru_step <- function(env, x, state, H) {
   gi <- ag_add(ag_matmul(env$weight_ih, x), env$bias_ih)
+  if (identical(env$reset_after, FALSE)) {
+    # Reset before the recurrent product (Keras reset_after = FALSE, ONNX
+    # linear_before_reset = 0): n = tanh(W_in x + b_in + W_hn (r h) + b_hn).
+    # The r/z rows of weight_hh multiply h, the n rows multiply r * h.
+    grz <- ag_add(ag_matmul(ag_slice_rows(env$weight_hh, 0L, 2L * H), state$h),
+                  ag_slice_rows(env$bias_hh, 0L, 2L * H))
+    rz <- ag_sigmoid(ag_add(ag_slice_rows(gi, 0L, 2L * H), grz))
+    r <- ag_slice_rows(rz, 0L, H)
+    z <- ag_slice_rows(rz, H, H)
+    hn <- ag_add(ag_matmul(ag_slice_rows(env$weight_hh, 2L * H, H), ag_mul(r, state$h)),
+                 ag_slice_rows(env$bias_hh, 2L * H, H))
+    n <- ag_tanh(ag_add(ag_slice_rows(gi, 2L * H, H), hn))
+    return(list(h = ag_add(n, ag_mul(z, ag_sub(state$h, n)))))
+  }
   gh <- ag_add(ag_matmul(env$weight_hh, state$h), env$bias_hh)
   part <- function(m, k) ag_slice_rows(m, k * H, H)
   # r and z share one add + sigmoid over their [2H] rows, then are sliced.
@@ -283,7 +309,8 @@ print.ag_lstm_cell <- function(x, ...) {
 
 #' @export
 print.ag_gru_cell <- function(x, ...) {
-  cat(sprintf("ag_gru_cell(%d -> %d) | init=%s\n", x$input_size, x$hidden_size, x$init))
+  cat(sprintf("ag_gru_cell(%d -> %d) | init=%s%s\n", x$input_size, x$hidden_size, x$init,
+              if (identical(x$reset_after, FALSE)) " | reset_after=FALSE" else ""))
   invisible(x)
 }
 
@@ -295,6 +322,7 @@ print.ag_lstm <- function(x, ...) {
 
 #' @export
 print.ag_gru <- function(x, ...) {
-  cat(sprintf("ag_gru(%d -> %d) | init=%s\n", x$input_size, x$hidden_size, x$cell$init))
+  cat(sprintf("ag_gru(%d -> %d) | init=%s%s\n", x$input_size, x$hidden_size, x$cell$init,
+              if (identical(x$cell$reset_after, FALSE)) " | reset_after=FALSE" else ""))
   invisible(x)
 }

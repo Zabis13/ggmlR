@@ -88,9 +88,10 @@ ag_eval.default <- function(model) {
 #' }
 ag_sequential <- function(...) {
   layers <- list(...)
-  # unwrap if a single list was passed
+  # unwrap if a single list of layers was passed -- not a single layer that is
+  # itself a plain list (ag_linear), which has a forward
   if (length(layers) == 1L && is.list(layers[[1L]]) &&
-      !is.environment(layers[[1L]])) {
+      !is.environment(layers[[1L]]) && !is.function(layers[[1L]][["forward"]])) {
     layers <- layers[[1L]]
   }
 

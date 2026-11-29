@@ -73,3 +73,17 @@ test_that("functional flatten reports the batch size from the element count", {
     expect_true(all(is.finite(p)))
   }
 })
+
+test_that("functional predict takes fewer samples than batch_size, as sequential does", {
+  set.seed(32)
+  inp <- ggml_input(shape = 3L)
+  out <- inp |> ggml_layer_dense(4L, activation = "relu") |> ggml_layer_dense(2L)
+  m <- ggml_compile(ggml_model(inputs = inp, outputs = out),
+                    optimizer = "adam", loss = "mse", backend = "cpu")
+  x <- matrix(rnorm(40 * 3), 40, 3)
+  m <- ggml_fit(m, x, matrix(runif(80), 40, 2), epochs = 1L, batch_size = 8L, verbose = 0L)
+  full <- ggml_predict(m, x, batch_size = 32L)
+  p5 <- ggml_predict(m, x[1:5, , drop = FALSE], batch_size = 32L)   # used to stop
+  expect_equal(dim(p5), c(5L, 2L))
+  expect_equal(p5, full[1:5, , drop = FALSE], tolerance = 1e-5, ignore_attr = TRUE)
+})
