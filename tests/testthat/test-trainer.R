@@ -346,13 +346,15 @@ test_that("loss weights are refused where they cannot apply", {
   cleanup_model(mc)
 })
 
-test_that("ggml_fit refuses sample_weight on a functional model", {
-  # It used to swallow the argument in `...` and train every output.
+test_that("ggml_fit honours a sample_weight mask on a functional model", {
+  # It used to swallow the argument in `...` and train every output; then it
+  # was refused; now it reaches the weighted-MSE loss node (test-fit-weights.R
+  # has the full rules). An all-zero mask empties the numerator: loss is 0.
   d <- make_regression()
   m <- build_functional()
-  expect_error(ggml_fit(m, d$x, d$y, batch_size = 16L, verbose = 0L,
-                        sample_weight = matrix(1, 64, 3)),
-               "ggml_trainer")
+  m <- ggml_fit(m, d$x, d$y, batch_size = 16L, verbose = 0L,
+                sample_weight = matrix(0, 64, 3))
+  expect_true(all(m$history$train_loss == 0))
   cleanup_model(m)
 })
 
