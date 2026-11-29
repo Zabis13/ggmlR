@@ -232,11 +232,12 @@ unmarshal_model.classif_ggml_model_marshaled <- function(model, inplace = FALSE,
   out <- list(
     model         = inner$model,
     class_names   = payload$class_names,
+    mode          = "classification",
     n_features    = payload$n_features,
     feature_names = payload$feature_names
   )
   out$ag_rebuild_fn <- inner$rebuild_fn   # NULL (not stored) for seq/functional
-  class(out) <- c("classif_ggml_model", "list")
+  class(out) <- c("classif_ggml_model", "ggmlr_tab_model", "list")
   out
 }
 
@@ -259,11 +260,12 @@ unmarshal_model.regr_ggml_model_marshaled <- function(model, inplace = FALSE, ..
   inner <- unmarshal_inner(payload$inner)
   out <- list(
     model         = inner$model,
+    mode          = "regression",
     n_features    = payload$n_features,
     feature_names = payload$feature_names
   )
   out$ag_rebuild_fn <- inner$rebuild_fn   # NULL (not stored) for seq/functional
-  class(out) <- c("regr_ggml_model", "list")
+  class(out) <- c("regr_ggml_model", "ggmlr_tab_model", "list")
   out
 }
 

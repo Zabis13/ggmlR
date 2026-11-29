@@ -815,6 +815,8 @@ ggml_opt_epoch <- function(opt_ctx, dataset, result_train = NULL, result_eval = 
 #' @param loss_mask_ne0 Width of the weighted-MSE weight tensor: \code{NULL} or
 #'   1 for per-datapoint weights, or the output width for a per-output mask.
 #'   Ignored by every other loss type.
+#' @param max_grad_norm Clip gradients by their global L2 norm before each
+#'   optimizer step: \code{NULL}, \code{Inf} or 0 = off, otherwise a positive number.
 #' @param weight_decay Decoupled weight decay, in \code{[0, 1]}; 0 turns it off.
 #'   Applied to trainable parameters only, so frozen weights are not decayed.
 #' @return List with elements `opt_ctx` and `lr_ud`
@@ -824,12 +826,14 @@ ggml_opt_init_for_fit <- function(sched, loss_type, optimizer = ggml_opt_optimiz
                                    opt_period = 1L, ctx_compute = NULL,
                                    inputs = NULL, outputs = NULL,
                                    loss_mask_ne0 = NULL,
-                                   weight_decay = 0) {
+                                   weight_decay = 0,
+                                   max_grad_norm = NULL) {
   weight_decay <- nn_check_weight_decay(weight_decay)  # before the context exists
   res <- .Call("R_ggml_opt_init_for_fit",
         sched, as.integer(loss_type), as.integer(optimizer), as.integer(opt_period),
         ctx_compute, inputs, outputs,
-        if (is.null(loss_mask_ne0)) NULL else as.numeric(loss_mask_ne0))
+        if (is.null(loss_mask_ne0)) NULL else as.numeric(loss_mask_ne0),
+        nn_check_max_grad_norm(max_grad_norm))
   nn_opt_apply_weight_decay(res$lr_ud, weight_decay)
   res
 }
@@ -852,6 +856,7 @@ ggml_opt_init_for_fit <- function(sched, loss_type, optimizer = ggml_opt_optimiz
 #' @param inputs Input tensor
 #' @param outputs List of output tensors, one per head
 #' @param weight_decay As for \code{ggml_opt_init_for_fit()}.
+#' @param max_grad_norm As for \code{ggml_opt_init_for_fit()}.
 #' @return List with elements `opt_ctx` and `lr_ud`
 #' @export
 #' @seealso \link{ggmlR-optimization}
@@ -859,13 +864,15 @@ ggml_opt_init_for_fit_multi <- function(sched, loss_types, loss_weights, labels_
                                         optimizer = ggml_opt_optimizer_type_adamw(),
                                         opt_period = 1L, ctx_compute = NULL,
                                         inputs = NULL, outputs = NULL,
-                                        weight_decay = 0) {
+                                        weight_decay = 0,
+                                        max_grad_norm = NULL) {
   if (!is.list(outputs)) outputs <- list(outputs)
   weight_decay <- nn_check_weight_decay(weight_decay)
   res <- .Call("R_ggml_opt_init_for_fit_multi",
         sched, as.integer(loss_types), as.numeric(loss_weights), as.numeric(labels_offs),
         as.integer(optimizer), as.integer(opt_period),
-        ctx_compute, inputs, outputs)
+        ctx_compute, inputs, outputs,
+        nn_check_max_grad_norm(max_grad_norm))
   nn_opt_apply_weight_decay(res$lr_ud, weight_decay)
   res
 }
@@ -877,6 +884,17 @@ nn_check_weight_decay <- function(weight_decay) {
       is.na(weight_decay) || weight_decay < 0 || weight_decay > 1)
     stop("'weight_decay' must be one number in [0, 1]", call. = FALSE)
   as.numeric(weight_decay)
+}
+
+# max_grad_norm for the ggml-opt global-norm clipping: NULL, Inf or 0 = off
+# (returned as 0, which ggml-opt reads as off), otherwise a positive number.
+nn_check_max_grad_norm <- function(max_grad_norm) {
+  if (is.null(max_grad_norm)) return(0)
+  if (!is.numeric(max_grad_norm) || length(max_grad_norm) != 1L ||
+      is.na(max_grad_norm) || max_grad_norm < 0)
+    stop("'max_grad_norm' must be NULL, Inf or one positive number", call. = FALSE)
+  if (is.infinite(max_grad_norm)) return(0)
+  as.numeric(max_grad_norm)
 }
 
 nn_opt_apply_weight_decay <- function(lr_ud, weight_decay) {
@@ -950,6 +968,8 @@ ggml_opt_get_lr <- function(lr_ud) {
 #' @param loss_mask_ne0 Width of the weighted-MSE weight tensor: \code{NULL} or
 #'   1 for per-datapoint weights, or the output width for a per-output mask.
 #'   Ignored by every other loss type.
+#' @param max_grad_norm Global-norm gradient clipping, as for
+#'   \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.
 #' @param weight_decay Decoupled weight decay in \code{[0, 1]}, as for
 #'   \code{\link{ggml_opt_init_for_fit}}; 0 turns it off.
 #' @return Data frame with columns epoch, train_loss, train_accuracy, val_loss, val_accuracy
@@ -975,7 +995,8 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
                      callbacks   = list(),
                      silent      = FALSE,
                      loss_mask_ne0 = NULL,
-                     weight_decay = 0) {
+                     weight_decay = 0,
+                     max_grad_norm = NULL) {
 
   # --- compute parameters (same as R_ggml_opt_fit) ---
   ndata <- as.integer(ggml_opt_dataset_ndata(dataset))
@@ -996,7 +1017,8 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
   ctx_list <- ggml_opt_init_for_fit(
     sched, loss_type, optimizer, opt_period,
     ctx_compute, inputs, outputs, loss_mask_ne0,
-    weight_decay = weight_decay
+    weight_decay = weight_decay,
+    max_grad_norm = max_grad_norm
   )
   opt_ctx <- ctx_list$opt_ctx
   lr_ud   <- ctx_list$lr_ud
@@ -1161,6 +1183,8 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
 #'   validation keys are `NA` when `val_split` is 0, and accuracy keys are `NA`
 #'   for heads whose loss is not cross-entropy.
 #' @param silent Whether to suppress per-epoch progress output
+#' @param max_grad_norm Global-norm gradient clipping, as for
+#'   \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.
 #' @param weight_decay Decoupled weight decay in \code{[0, 1]}, as for
 #'   \code{\link{ggml_opt_init_for_fit}}; 0 turns it off.
 #' @return Data frame with columns epoch, train_loss, train_accuracy, val_loss,
@@ -1194,7 +1218,8 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
                                shuffle_all = shuffle,
                                callbacks   = list(),
                                silent      = FALSE,
-                               weight_decay = 0) {
+                               weight_decay = 0,
+                               max_grad_norm = NULL) {
 
   if (!is.list(outputs)) outputs <- list(outputs)
   n_head <- length(outputs)
@@ -1256,7 +1281,8 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
   ctx_list <- ggml_opt_init_for_fit_multi(
     sched, loss_types, loss_weights, labels_offs,
     optimizer, opt_period, ctx_compute, inputs, outputs,
-    weight_decay = weight_decay
+    weight_decay = weight_decay,
+    max_grad_norm = max_grad_norm
   )
   opt_ctx <- ctx_list$opt_ctx
   lr_ud   <- ctx_list$lr_ud

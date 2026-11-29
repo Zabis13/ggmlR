@@ -36,6 +36,9 @@ Reduces LR when a metric stops improving.
 Other callbacks: 
 \code{\link{ggml_callback_early_stopping}()},
 \code{\link{ggml_schedule_cosine_decay}()},
+\code{\link{ggml_schedule_cyclic}()},
+\code{\link{ggml_schedule_decay_expo}()},
+\code{\link{ggml_schedule_decay_time}()},
 \code{\link{ggml_schedule_step_decay}()}
 }
 \concept{callbacks}

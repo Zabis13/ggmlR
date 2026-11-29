@@ -74,6 +74,18 @@ ggml_callback_early_stopping <- function(monitor = "val_loss", patience = 5,
 # LR Schedulers
 # ============================================================================
 
+# The optimizer's LR userdata keeps one rate per optimizer (adamw, sgd) and only
+# the active one is used. The schedulers used to read and write the adamw slot
+# alone, so with optimizer = "sgd" they silently did nothing. Both slots are now
+# kept equal: set writes both, get reads adamw (equal to sgd by construction).
+.ggml_sched_get_lr <- function(state) {
+  as.numeric(.Call("R_ggml_opt_get_lr", state$lr_ud)["adamw"])
+}
+.ggml_sched_set_lr <- function(state, lr) {
+  .Call("R_ggml_opt_set_lr", state$lr_ud, as.numeric(lr), as.numeric(lr))
+  invisible(NULL)
+}
+
 #' Step decay LR scheduler
 #'
 #' Reduces LR by a factor every `step_size` epochs.
@@ -87,10 +99,8 @@ ggml_schedule_step_decay <- function(step_size = 10, gamma = 0.1) {
   list(
     on_epoch_begin = function(epoch, logs, state) {
       if (epoch > 1 && (epoch - 1) %% step_size == 0) {
-        lr <- .Call("R_ggml_opt_get_lr", state$lr_ud)
-        new_lr <- lr["adamw"] * gamma
-        .Call("R_ggml_opt_set_lr", state$lr_ud,
-              as.numeric(new_lr), as.numeric(NA))
+        new_lr <- .ggml_sched_get_lr(state) * gamma
+        .ggml_sched_set_lr(state, new_lr)
         message(sprintf("Epoch %d: LR reduced to %.6f", epoch, new_lr))
       }
       invisible(NULL)
@@ -118,13 +128,11 @@ ggml_schedule_cosine_decay <- function(eta_min = 0, T_max = NULL) {
     },
     on_epoch_begin = function(epoch, logs, state) {
       if (is.null(eta_max)) {
-        lr <- .Call("R_ggml_opt_get_lr", state$lr_ud)
-        eta_max <<- lr["adamw"]
+        eta_max <<- .ggml_sched_get_lr(state)
       }
       t_max <- if (!is.null(T_max)) T_max else state$nepoch
       new_lr <- eta_min + 0.5 * (eta_max - eta_min) * (1 + cos(pi * (epoch - 1) / t_max))
-      .Call("R_ggml_opt_set_lr", state$lr_ud,
-            as.numeric(new_lr), as.numeric(NA))
+      .ggml_sched_set_lr(state, new_lr)
       invisible(NULL)
     }
   )
@@ -170,10 +178,8 @@ ggml_schedule_reduce_on_plateau <- function(monitor = "val_loss", factor = 0.5,
       } else {
         wait <<- wait + 1L
         if (wait >= patience) {
-          lr <- .Call("R_ggml_opt_get_lr", state$lr_ud)
-          new_lr <- max(lr["adamw"] * factor, min_lr)
-          .Call("R_ggml_opt_set_lr", state$lr_ud,
-                as.numeric(new_lr), as.numeric(NA))
+          new_lr <- max(.ggml_sched_get_lr(state) * factor, min_lr)
+          .ggml_sched_set_lr(state, new_lr)
           message(sprintf("Epoch %d: LR reduced to %.6f (plateau on %s)",
                           epoch, new_lr, monitor))
           wait <<- 0L
@@ -182,4 +188,78 @@ ggml_schedule_reduce_on_plateau <- function(monitor = "val_loss", factor = 0.5,
       invisible(NULL)
     }
   )
+}
+
+# The three schedules below are the remaining values of dials::rate_schedule()
+# (as brulee defines them), so a tuned rate_schedule maps one to one. Each takes
+# its base rate -- `initial` -- from the optimizer's LR at the first epoch of
+# every fit (the learning rate given to the fit), like the cosine schedule.
+# Epochs count from 0 in the formulas: the first epoch runs at `initial`.
+
+# A schedule whose LR is f(initial, e) with e = epoch - 1.
+.ggml_schedule_formula <- function(f) {
+  initial <- NULL
+  list(
+    on_train_begin = function(logs, state) {
+      initial <<- NULL
+      invisible(NULL)
+    },
+    on_epoch_begin = function(epoch, logs, state) {
+      if (is.null(initial)) initial <<- .ggml_sched_get_lr(state)
+      .ggml_sched_set_lr(state, f(initial, epoch - 1))
+      invisible(NULL)
+    }
+  )
+}
+
+#' Time-decay LR scheduler
+#'
+#' \code{lr = initial / (1 + decay * e)} at epoch \code{e} (counted from 0),
+#' where \code{initial} is the learning rate the fit starts with. The
+#' \code{"decay_time"} value of \code{dials::rate_schedule()}.
+#'
+#' @param decay Decay rate (non-negative).
+#' @return List with on_train_begin and on_epoch_begin functions.
+#' @export
+#' @family callbacks
+ggml_schedule_decay_time <- function(decay = 1) {
+  stopifnot(is.numeric(decay), length(decay) == 1L, decay >= 0)
+  .ggml_schedule_formula(function(initial, e) initial / (1 + decay * e))
+}
+
+#' Exponential-decay LR scheduler
+#'
+#' \code{lr = initial * exp(-decay * e)} at epoch \code{e} (counted from 0),
+#' where \code{initial} is the learning rate the fit starts with. The
+#' \code{"decay_expo"} value of \code{dials::rate_schedule()}.
+#'
+#' @param decay Decay rate (non-negative).
+#' @return List with on_train_begin and on_epoch_begin functions.
+#' @export
+#' @family callbacks
+ggml_schedule_decay_expo <- function(decay = 1) {
+  stopifnot(is.numeric(decay), length(decay) == 1L, decay >= 0)
+  .ggml_schedule_formula(function(initial, e) initial * exp(-decay * e))
+}
+
+#' Cyclic (triangular) LR scheduler
+#'
+#' The learning rate rises linearly from \code{initial} (the rate the fit starts
+#' with) to \code{largest} over \code{step_size} epochs, falls back over the next
+#' \code{step_size}, and repeats. The \code{"cyclic"} value of
+#' \code{dials::rate_schedule()}.
+#'
+#' @param largest Peak learning rate.
+#' @param step_size Epochs per half cycle (positive).
+#' @return List with on_train_begin and on_epoch_begin functions.
+#' @export
+#' @family callbacks
+ggml_schedule_cyclic <- function(largest = 0.1, step_size = 5) {
+  stopifnot(is.numeric(largest), length(largest) == 1L, largest > 0,
+            is.numeric(step_size), length(step_size) == 1L, step_size > 0)
+  .ggml_schedule_formula(function(initial, e) {
+    cycle <- floor(1 + e / (2 * step_size))
+    x <- abs(e / step_size - 2 * cycle + 1)
+    initial + (largest - initial) * max(0, 1 - x)
+  })
 }

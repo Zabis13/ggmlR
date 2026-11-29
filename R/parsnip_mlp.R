@@ -20,9 +20,16 @@ make_mlp_ggml <- function() {
 
   # --- argument mapping ---------------------------------------------------
   # parsnip name    → ggmlR name
-  parsnip::set_model_arg("mlp", "ggml", "hidden_units", "hidden_layers",
+  # hidden_units is the width of each hidden layer (one layer unless the engine
+  # argument n_layers says otherwise); a vector still gives the layers directly.
+  parsnip::set_model_arg("mlp", "ggml", "hidden_units", "hidden_units",
                          has_submodel = FALSE,
-                         func = list(pkg = "dials", fun = "hidden_units"))
+                         func = list(pkg = "dials", fun = "hidden_units",
+                                     range = c(8L, 256L)))
+  parsnip::set_model_arg("mlp", "ggml", "penalty", "weight_decay",
+                         has_submodel = FALSE,
+                         func = list(pkg = "dials", fun = "penalty",
+                                     range = c(-6, -1)))
   parsnip::set_model_arg("mlp", "ggml", "epochs", "epochs",
                          has_submodel = FALSE,
                          func = list(pkg = "dials", fun = "epochs"))
@@ -31,17 +38,39 @@ make_mlp_ggml <- function() {
                          func = list(pkg = "dials", fun = "dropout"))
   # Only activations that nn_apply_activation() knows AND that train (have a
   # backward): dials::activation() alone offers 23 values, most of which would
-  # stop tune_grid() with "Unknown activation". hardsigmoid/hardswish run
-  # forward but have no backward yet; "linear" is not implemented. Same idea
-  # as brulee's registration.
+  # stop tune_grid() with "Unknown activation". hardsigmoid/hardswish have a
+  # backward since 2026-11 (ggml-graph.c); "linear" is not implemented. Same
+  # idea as brulee's registration.
   parsnip::set_model_arg("mlp", "ggml", "activation", "activation",
                          has_submodel = FALSE,
                          func = list(pkg = "dials", fun = "activation",
                                      values = c("relu", "sigmoid", "tanh",
-                                                "silu", "gelu")))
+                                                "silu", "gelu", "hardsigmoid",
+                                                "hardswish")))
   parsnip::set_model_arg("mlp", "ggml", "learn_rate", "learn_rate",
                          has_submodel = FALSE,
-                         func = list(pkg = "dials", fun = "learn_rate"))
+                         func = list(pkg = "dials", fun = "learn_rate",
+                                     range = c(-4, -1)))
+
+  # Engine arguments, tunable through set_engine("ggml", x = tune()). Names and
+  # dials objects follow the brulee engine, so tune_grid()/grid_*() know them;
+  # only n_layers has a ggmlR dials object (ggml_n_layers()).
+  eng_args <- list(
+    list("batch_size",     "batch_size",     list(pkg = "dials", fun = "batch_size")),
+    list("stop_iter",      "stop_iter",      list(pkg = "dials", fun = "stop_iter")),
+    list("rate_schedule",  "rate_schedule",  list(pkg = "dials", fun = "rate_schedule",
+                                                  values = .ggmlr_tab_schedules)),
+    list("rate_decay",     "rate_decay",     list(pkg = "dials", fun = "rate_decay")),
+    list("rate_reduction", "rate_reduction", list(pkg = "dials", fun = "rate_reduction")),
+    list("rate_steps",     "rate_steps",     list(pkg = "dials", fun = "rate_steps")),
+    list("rate_largest",   "rate_largest",   list(pkg = "dials", fun = "rate_largest")),
+    list("rate_step_size", "rate_step_size", list(pkg = "dials", fun = "rate_step_size")),
+    list("n_layers",       "n_layers",       list(pkg = "ggmlR", fun = "ggml_n_layers"))
+  )
+  for (a in eng_args) {
+    parsnip::set_model_arg("mlp", "ggml", a[[1]], a[[2]], has_submodel = FALSE,
+                           func = a[[3]])
+  }
 
   # --- fit ----------------------------------------------------------------
   parsnip::set_fit(
@@ -153,23 +182,9 @@ make_mlp_ggml <- function() {
 
 # ── Internal helpers ────────────────────────────────────────────────────────
 
-# One-shot callback that sets the optimizer learning rate at the start of the
-# first epoch. Works for both adam and sgd optimizers — we update the slot
-# matching `optimizer`. Internal; not exported.
-.ggmlr_parsnip_lr_callback <- function(lr, optimizer = "adam") {
-  list(
-    on_epoch_begin = function(epoch, logs, state) {
-      if (epoch == 1L) {
-        adamw_lr <- if (identical(optimizer, "adam")) as.numeric(lr) else as.numeric(NA)
-        sgd_lr   <- if (identical(optimizer, "sgd"))  as.numeric(lr) else as.numeric(NA)
-        .Call("R_ggml_opt_set_lr", state$lr_ud, adamw_lr, sgd_lr)
-      }
-      invisible(NULL)
-    }
-  )
-}
-
 # ── Fit wrappers (called by parsnip) ────────────────────────────────────────
+# Thin: the pipeline lives in .ggmlr_tab_fit() (R/tabular_core.R), shared with
+# the mlr3 learners. The learning rate is applied there.
 
 #' parsnip ggml engine: classification fit
 #'
@@ -178,11 +193,17 @@ make_mlp_ggml <- function() {
 #'
 #' @param x Numeric matrix of predictors.
 #' @param y Factor of class labels.
-#' @param hidden_layers Integer vector of hidden layer widths.
+#' @param hidden_units Width of each hidden layer (`mlp(hidden_units =)`); a
+#'   vector gives the layer widths directly. With `n_layers`, that many layers
+#'   of this width.
+#' @param n_layers Number of hidden layers of `hidden_units` each (engine
+#'   argument, tunable; dials object [ggml_n_layers()]).
+#' @param hidden_layers Integer vector of hidden layer widths; wins over
+#'   `hidden_units`/`n_layers`. Default (all three unset): `c(128, 64)`.
 #' @param epochs Number of training epochs.
 #' @param dropout Dropout rate in `[0, 1)`.
 #' @param activation Hidden activation, e.g. `"relu"`.
-#' @param learn_rate Optional learning rate (applied via callback).
+#' @param learn_rate Optional learning rate.
 #' @param batch_size Minibatch size.
 #' @param verbose Verbosity level (0/1/2).
 #' @param validation_split Fraction in `[0, 1)` for validation.
@@ -191,13 +212,27 @@ make_mlp_ggml <- function() {
 #' @param backend One of `"auto"`, `"cpu"`, `"vulkan"`.
 #' @param seed Optional integer RNG seed for reproducible weight init / training.
 #' @param weight_decay Decoupled weight decay passed to [ggml_compile()]
-#'   (0 = none; the `penalty` of the linear-model engines).
+#'   (0 = none; `mlp(penalty =)` and the `penalty` of the linear-model engines).
+#' @param stop_iter Early stopping after this many epochs without improvement
+#'   of the validation loss (training loss without a validation split); `NULL`
+#'   = off. Same name as in brulee / dials.
+#' @param rate_schedule Learning-rate schedule: `"none"`, `"step"`,
+#'   `"decay_time"`, `"decay_expo"`, `"cyclic"` (the dials values) or
+#'   `"cosine"`, `"plateau"`.
+#' @param rate_decay,rate_reduction,rate_steps,rate_largest,rate_step_size
+#'   Schedule parameters, named as in dials: `rate_decay` for the decay
+#'   schedules, `rate_reduction`/`rate_steps` for step and plateau,
+#'   `rate_largest`/`rate_step_size` for cyclic.
+#' @param max_grad_norm Clip gradients by global norm ([ggml_compile()]);
+#'   `Inf` = off.
 #' @param ... Unused.
 #' @return A fitted `ggmlr_parsnip_model` object.
 #' @keywords internal
 #' @export
 ggmlr_parsnip_fit_classif <- function(x, y,
-                                      hidden_layers = c(128L, 64L),
+                                      hidden_units = NULL,
+                                      n_layers = NULL,
+                                      hidden_layers = NULL,
                                       epochs = 10L,
                                       dropout = 0.2,
                                       activation = "relu",
@@ -210,61 +245,19 @@ ggmlr_parsnip_fit_classif <- function(x, y,
                                       backend = "auto",
                                       seed = NULL,
                                       weight_decay = 0,
+                                      stop_iter = NULL,
+                                      rate_schedule = "none",
+                                      rate_decay = 1,
+                                      rate_reduction = 0.5,
+                                      rate_steps = 5L,
+                                      rate_largest = 0.1,
+                                      rate_step_size = 5L,
+                                      max_grad_norm = Inf,
                                       ...) {
-  ggml_set_seed(seed)
-
-  if (!is.null(learn_rate)) {
-    callbacks <- c(callbacks,
-                   list(.ggmlr_parsnip_lr_callback(learn_rate, optimizer)))
-  }
-
-  n_features <- ncol(x)
-  class_names <- levels(y)
-  n_out <- length(class_names)
-
-  # One-hot encode y
-  y_int <- as.integer(y)
-  y_mat <- matrix(0, nrow = nrow(x), ncol = n_out)
-  y_mat[cbind(seq_len(nrow(x)), y_int)] <- 1
-
-  model <- ggml_default_mlp(
-    n_features    = n_features,
-    n_out         = n_out,
-    task_type     = "classif",
-    hidden_layers = as.integer(hidden_layers),
-    activation    = activation,
-    dropout       = dropout
-  )
-
-  if (identical(backend, "gpu")) backend <- "vulkan"
-  model <- ggml_compile(model,
-                        optimizer = optimizer,
-                        loss      = "categorical_crossentropy",
-                        backend   = backend,
-                        weight_decay = weight_decay)
-
-  fit_time <- system.time(
-    model <- ggml_fit(
-      model,
-      x                = x,
-      y                = y_mat,
-      epochs           = as.integer(epochs),
-      batch_size       = as.integer(batch_size),
-      validation_split = validation_split,
-      verbose          = as.integer(verbose),
-      callbacks        = callbacks
-    )
-  )[["elapsed"]]
-
-  out <- list(
-    model         = model,
-    class_names   = class_names,
-    n_features    = n_features,
-    feature_names = colnames(x),
-    mode          = "classification",
-    fit_time      = fit_time
-  )
-  class(out) <- "ggmlr_parsnip_model"
+  spec <- .ggmlr_parsnip_spec(environment())
+  out <- .ggmlr_tab_fit(x, y, mode = "classification", spec = spec,
+                        class_names = levels(y), label = "parsnip ggml")
+  class(out) <- c("ggmlr_parsnip_model", class(out))
   out
 }
 
@@ -279,7 +272,9 @@ ggmlr_parsnip_fit_classif <- function(x, y,
 #' @keywords internal
 #' @export
 ggmlr_parsnip_fit_regr <- function(x, y,
-                                   hidden_layers = c(128L, 64L),
+                                   hidden_units = NULL,
+                                   n_layers = NULL,
+                                   hidden_layers = NULL,
                                    epochs = 10L,
                                    dropout = 0.2,
                                    activation = "relu",
@@ -292,56 +287,47 @@ ggmlr_parsnip_fit_regr <- function(x, y,
                                    backend = "auto",
                                    seed = NULL,
                                    weight_decay = 0,
+                                   stop_iter = NULL,
+                                   rate_schedule = "none",
+                                   rate_decay = 1,
+                                   rate_reduction = 0.5,
+                                   rate_steps = 5L,
+                                   rate_largest = 0.1,
+                                   rate_step_size = 5L,
+                                   max_grad_norm = Inf,
                                    ...) {
-  ggml_set_seed(seed)
-
-  if (!is.null(learn_rate)) {
-    callbacks <- c(callbacks,
-                   list(.ggmlr_parsnip_lr_callback(learn_rate, optimizer)))
-  }
-
-  n_features <- ncol(x)
-
-  model <- ggml_default_mlp(
-    n_features    = n_features,
-    n_out         = 1L,
-    task_type     = "regr",
-    hidden_layers = as.integer(hidden_layers),
-    activation    = activation,
-    dropout       = dropout
-  )
-
-  if (identical(backend, "gpu")) backend <- "vulkan"
-  model <- ggml_compile(model,
-                        optimizer = optimizer,
-                        loss      = "mse",
-                        backend   = backend,
-                        weight_decay = weight_decay)
-
-  y_mat <- matrix(as.double(y), ncol = 1L)
-
-  fit_time <- system.time(
-    model <- ggml_fit(
-      model,
-      x                = x,
-      y                = y_mat,
-      epochs           = as.integer(epochs),
-      batch_size       = as.integer(batch_size),
-      validation_split = validation_split,
-      verbose          = as.integer(verbose),
-      callbacks        = callbacks
-    )
-  )[["elapsed"]]
-
-  out <- list(
-    model         = model,
-    n_features    = n_features,
-    feature_names = colnames(x),
-    mode          = "regression",
-    fit_time      = fit_time
-  )
-  class(out) <- "ggmlr_parsnip_model"
+  spec <- .ggmlr_parsnip_spec(environment())
+  out <- .ggmlr_tab_fit(x, y, mode = "regression", spec = spec,
+                        label = "parsnip ggml")
+  class(out) <- c("ggmlr_parsnip_model", class(out))
   out
+}
+
+# parsnip / dials argument names -> the core's spec. hidden_units is the layer
+# width: a vector is taken as the layers themselves (as before), a single
+# number is one layer unless n_layers asks for more.
+.ggmlr_parsnip_spec <- function(e) {
+  hidden_layers <- e$hidden_layers
+  n_layers      <- e$n_layers
+  units         <- NULL
+  if (is.null(hidden_layers) && !is.null(e$hidden_units)) {
+    if (length(e$hidden_units) > 1L) {
+      hidden_layers <- e$hidden_units
+    } else {
+      units    <- e$hidden_units
+      n_layers <- n_layers %||% 1L
+    }
+  }
+  list(hidden_layers = hidden_layers, n_layers = n_layers, units = units,
+       epochs = e$epochs, dropout = e$dropout, activation = e$activation,
+       learning_rate = e$learn_rate, batch_size = e$batch_size,
+       verbose = e$verbose, validation_split = e$validation_split,
+       callbacks = e$callbacks, optimizer = e$optimizer, backend = e$backend,
+       seed = e$seed, weight_decay = e$weight_decay,
+       patience = e$stop_iter, lr_schedule = e$rate_schedule,
+       rate_decay = e$rate_decay, rate_reduction = e$rate_reduction,
+       rate_steps = e$rate_steps, rate_largest = e$rate_largest,
+       rate_step_size = e$rate_step_size, max_grad_norm = e$max_grad_norm)
 }
 
 # ── Predict method ──────────────────────────────────────────────────────────
@@ -349,31 +335,14 @@ ggmlr_parsnip_fit_regr <- function(x, y,
 #' @keywords internal
 #' @export
 predict.ggmlr_parsnip_model <- function(object, new_data, type = "class", ...) {
-  # Keep only the predictor columns seen at fit time. Callers such as
-  # augment() pass the full data frame (predictors + outcome), and the outcome
-  # is often a factor; coercing those extra columns to a numeric matrix would
-  # emit "NAs introduced by coercion" and feed the model the wrong column count.
-  # feature_names may be NULL for models fitted before it was recorded — fall
-  # back to using all columns in that case (original behaviour).
-  if (!is.null(object$feature_names) && is.data.frame(new_data)) {
-    missing_cols <- setdiff(object$feature_names, names(new_data))
-    if (length(missing_cols)) {
-      stop("new_data is missing predictor column(s): ",
-           paste(missing_cols, collapse = ", "), call. = FALSE)
-    }
-    new_data <- new_data[, object$feature_names, drop = FALSE]
-  }
-  x <- as.matrix(new_data)
-  storage.mode(x) <- "double"
+  # .ggmlr_tab_predict keeps only the predictor columns seen at fit time:
+  # augment() passes the full data frame (predictors + outcome), and the
+  # outcome is often a factor. feature_names may be NULL for models fitted
+  # before it was recorded -- then all columns are used, as before.
+  raw <- .ggmlr_tab_predict(object, new_data)
 
-  raw <- ggml_predict(object$model, x)
-  if (!is.matrix(raw)) {
-    raw <- matrix(raw, nrow = nrow(x))
-  }
-
-  if (object$mode == "classification") {
+  if (identical(object[["mode"]], "classification")) {
     if (type == "prob") {
-      colnames(raw) <- object$class_names
       out <- as.data.frame(raw)
       names(out) <- paste0(".pred_", object$class_names)
       tibble::as_tibble(out)
@@ -383,6 +352,34 @@ predict.ggmlr_parsnip_model <- function(object, new_data, type = "class", ...) {
                                           levels = object$class_names))
     }
   } else {
-    tibble::tibble(.pred = as.double(raw[, 1L]))
+    tibble::tibble(.pred = raw)
   }
+}
+
+#' Number of Hidden Layers (dials parameter)
+#'
+#' A \pkg{dials} parameter for the \code{n_layers} engine argument of the
+#' \code{"ggml"} engine of \code{parsnip::mlp()}: that many hidden layers, each
+#' \code{hidden_units} wide. 0 layers is a linear (or logistic / multinomial)
+#' model.
+#'
+#' @param range Two integers, the smallest and largest number of layers.
+#' @param trans A transformation object, or \code{NULL} for none.
+#' @return A \code{dials} quantitative parameter.
+#' @export
+#' @examples
+#' \donttest{
+#' if (requireNamespace("dials", quietly = TRUE)) ggml_n_layers()
+#' }
+ggml_n_layers <- function(range = c(1L, 4L), trans = NULL) {
+  if (!requireNamespace("dials", quietly = TRUE))
+    stop("ggml_n_layers() needs the 'dials' package.", call. = FALSE)
+  dials::new_quant_param(
+    type      = "integer",
+    range     = range,
+    inclusive = c(TRUE, TRUE),
+    trans     = trans,
+    label     = c(n_layers = "# Hidden Layers"),
+    finalize  = NULL
+  )
 }

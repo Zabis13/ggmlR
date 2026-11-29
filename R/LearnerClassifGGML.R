@@ -140,12 +140,33 @@
         dropout          = paradox::p_dbl(lower = 0, upper = 1 - 1e-8,
                                           default = 0.2, tags = "train"),
         callbacks        = paradox::p_uty(default = list(), tags = "train"),
-        # Autograd-only parameters (ignored by the sequential/functional
-        # tradepath, where ggml_compile() owns the learning rate).
+        # learning_rate applies to every model (the shared core sets it at the
+        # start of ggml_fit). max_grad_norm clips by global norm on every path
+        # (inside ggml-opt for sequential/functional models).
         learning_rate    = paradox::p_dbl(lower = 0, default = 1e-3,
                                           tags = "train"),
         max_grad_norm    = paradox::p_dbl(lower = 0, default = Inf,
                                           tags = "train"),
+        # Architecture as tunable numbers: n_layers hidden layers of `units`
+        # each; an explicitly set hidden_layers wins (default c(128, 64)).
+        n_layers         = paradox::p_int(lower = 0L, tags = "train"),
+        units            = paradox::p_int(lower = 1L, default = 64L, tags = "train"),
+        weight_decay     = paradox::p_dbl(lower = 0, upper = 1, default = 0,
+                                          tags = "train"),
+        # Early stopping after `patience` epochs without improvement of
+        # val_loss (train_loss without a validation split). Unset = off.
+        patience         = paradox::p_int(lower = 1L, tags = "train"),
+        # Learning-rate schedule and its parameters (dials names).
+        lr_schedule      = paradox::p_fct(levels = c("none", "step", "decay_time",
+                                                     "decay_expo", "cyclic",
+                                                     "cosine", "plateau"),
+                                          default = "none", tags = "train"),
+        rate_decay       = paradox::p_dbl(lower = 0, default = 1, tags = "train"),
+        rate_reduction   = paradox::p_dbl(lower = 0, upper = 1, default = 0.5,
+                                          tags = "train"),
+        rate_steps       = paradox::p_int(lower = 1L, default = 5L, tags = "train"),
+        rate_largest     = paradox::p_dbl(lower = 0, default = 0.1, tags = "train"),
+        rate_step_size   = paradox::p_int(lower = 1L, default = 5L, tags = "train"),
         # Reproducibility: fixes weight init, dropout masks and shuffling.
         # Unset = non-deterministic. See ggml_set_seed().
         seed             = paradox::p_int(tags = "train")
@@ -158,7 +179,6 @@
         validation_split = 0,
         verbose          = 0L,
         backend          = "auto",
-        hidden_layers    = c(128L, 64L),
         activation       = "relu",
         dropout          = 0.2,
         callbacks        = list(),
@@ -208,169 +228,30 @@
     # must output raw logits; fused softmax cross-entropy is applied here.
     # Returns the trained (in-place updated) ag_sequential module.
     .train_autograd = function(model, x, y, pars) {
-      xt <- t(x)                       # [features, rows]
-      yt <- t(y)                       # [classes, rows]
-      n  <- ncol(xt)
-      bs <- min(pars$batch_size, n)
-
-      params <- model$parameters()
-      opt <- switch(pars$optimizer,
-        sgd  = optimizer_sgd(params, lr = pars$learning_rate),
-        adam = optimizer_adam(params, lr = pars$learning_rate),
-        optimizer_adam(params, lr = pars$learning_rate)
-      )
-
-      ag_train(model)
-      for (epoch in seq_len(pars$epochs)) {
-        perm <- sample.int(n)
-        for (start in seq(1L, n, by = bs)) {
-          idx <- perm[start:min(start + bs - 1L, n)]
-          xb  <- ag_tensor(xt[, idx, drop = FALSE])
-          yb  <- yt[, idx, drop = FALSE]
-
-          with_grad_tape({
-            logits <- model$forward(xb)
-            loss   <- ag_softmax_cross_entropy_loss(logits, yb)
-          })
-          grads <- backward(loss)
-          if (is.finite(pars$max_grad_norm)) {
-            clip_grad_norm(params, grads, pars$max_grad_norm)
-          }
-          opt$step(grads)
-          opt$zero_grad()
-        }
-        if (pars$verbose > 0L) {
-          cat(sprintf("[classif.ggml autograd] epoch %d/%d  loss = %.6f\n",
-                      epoch, pars$epochs, as.numeric(.ag_data(loss))))
-        }
-      }
-      ag_eval(model)
-      model
+      .ggmlr_tab_train_autograd(model, x, y, pars, mode = "classification",
+                                label = "classif.ggml")
     },
 
+    # The pipeline lives in .ggmlr_tab_fit() (R/tabular_core.R), shared with
+    # the regression learner and the parsnip engines.
     .train = function(task) {
       pars <- self$param_set$get_values(tags = "train")
-      # Reproducibility: fix RNG before any weight init / shuffling / dropout.
-      ggml_set_seed(pars$seed)
-      if (identical(pars$backend, "gpu")) pars$backend <- "vulkan"
-
-      x <- as.matrix(task$data(cols = task$feature_names))
-      storage.mode(x) <- "double"
-
-      class_names <- task$class_names
-      n_out <- length(class_names)
-      truth <- task$truth()
-      y_int <- match(as.character(truth), class_names) - 1L  # 0-based
-      y <- matrix(0, nrow = nrow(x), ncol = n_out)
-      y[cbind(seq_len(nrow(x)), y_int + 1L)] <- 1
-
-      builder <- self$model_fn %||% function(task, n_features, n_out, pars) {
-        ggml_default_mlp(
-          n_features    = n_features,
-          n_out         = n_out,
-          task_type     = "classif",
-          hidden_layers = pars$hidden_layers,
-          activation    = pars$activation,
-          dropout       = pars$dropout
-        )
-      }
-
-      model <- builder(task, ncol(x), n_out, pars)
-      if (!inherits(model, c("ggml_sequential_model", "ggml_functional_model",
-                             "ag_sequential"))) {
-        stop("`model_fn` must return an uncompiled ggml sequential, ",
-             "functional, or ag_sequential model (got class: ",
-             paste(class(model), collapse = "/"), ").")
-      }
-
-      # Autograd tradepath: ag_sequential modules use an R-level training loop
-      # (gradient tape + Adam/SGD) rather than ggml_compile()/ggml_fit().
-      if (inherits(model, "ag_sequential")) {
-        # Observation weights are only honoured by the sequential/functional
-        # tradepath (via ggml_fit). The autograd loop does not apply them, so
-        # warn loudly rather than silently ignoring task weights.
-        if (!is.null(private$.extract_weights(task))) {
-          warning("LearnerClassifGGML: task observation weights are ignored ",
-                  "by the autograd tradepath (ag_sequential model_fn). They ",
-                  "are only applied by the sequential/functional tradepath.",
-                  call. = FALSE)
-        }
-        train_loop <- self$training_fn %||% private$.train_autograd
-        model <- train_loop(model, x, y, pars)
-
-        # Zero-arg rebuild closure for marshal (M2): captures only dims + pars,
-        # NOT the task (so it serializes cheaply). User `model_fn`s that read
-        # `task` are therefore not marshalable in the autograd tradepath.
-        local_builder <- builder
-        nf <- ncol(x); no <- n_out; pars_snap <- pars
-        rebuild_fn <- function() local_builder(NULL, nf, no, pars_snap)
-
-        out <- list(
-          model         = model,
-          class_names   = class_names,
-          n_features    = ncol(x),
-          feature_names = task$feature_names,
-          ag_rebuild_fn = rebuild_fn
-        )
-        class(out) <- c("classif_ggml_model", "list")
-        return(out)
-      }
-
-      model <- ggml_compile(
-        model,
-        optimizer = pars$optimizer,
-        loss      = "categorical_crossentropy",
-        backend   = pars$backend
-      )
-
-      sample_weight <- private$.extract_weights(task)
-
-      fit_args <- list(
-        model,
-        x                = x,
-        y                = y,
-        epochs           = pars$epochs,
-        batch_size       = pars$batch_size,
-        validation_split = pars$validation_split,
-        verbose          = pars$verbose,
-        callbacks        = pars$callbacks %||% list()
-      )
-      if (!is.null(sample_weight)) {
-        fit_args$sample_weight <- sample_weight
-      }
-      model <- do.call(ggml_fit, fit_args)
-
-      out <- list(
-        model         = model,
-        class_names   = class_names,
-        n_features    = ncol(x),
-        feature_names = task$feature_names
-      )
-      class(out) <- c("classif_ggml_model", "list")
+      out <- .ggmlr_tab_fit(
+        task$data(cols = task$feature_names), task$truth(),
+        mode        = "classification",
+        spec        = pars,
+        weights     = private$.extract_weights(task),
+        model_fn    = self$model_fn,
+        task        = task,
+        training_fn = self$training_fn %||% private$.train_autograd,
+        class_names = task$class_names,
+        label       = "LearnerClassifGGML")
+      class(out) <- c("classif_ggml_model", "ggmlr_tab_model", "list")
       out
     },
 
     .predict = function(task) {
-      x <- as.matrix(task$data(cols = task$feature_names))
-      storage.mode(x) <- "double"
-
-      model <- self$model$model
-
-      if (inherits(model, "ag_sequential")) {
-        ag_eval(model)
-        logits <- .ag_data(model$forward(ag_tensor(t(x))))  # [classes, rows]
-        # Numerically stable softmax over classes (columns are samples).
-        mx   <- apply(logits, 2L, max)
-        e    <- exp(sweep(logits, 2L, mx, "-"))
-        prob <- t(sweep(e, 2L, colSums(e), "/"))             # [rows, classes]
-      } else {
-        prob <- ggml_predict(model, x)
-        if (!is.matrix(prob)) {
-          prob <- matrix(prob, nrow = nrow(x))
-        }
-      }
-      colnames(prob) <- self$model$class_names
-
+      prob <- .ggmlr_tab_predict(self$model, task$data(cols = task$feature_names))
       out <- list()
       if ("prob" %in% self$predict_type) {
         out$prob <- prob

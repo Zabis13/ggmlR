@@ -13,7 +13,8 @@ ggml_opt_init_for_fit(
   inputs = NULL,
   outputs = NULL,
   loss_mask_ne0 = NULL,
-  weight_decay = 0
+  weight_decay = 0,
+  max_grad_norm = NULL
 )
 }
 \arguments{
@@ -37,6 +38,9 @@ Ignored by every other loss type.}
 
 \item{weight_decay}{Decoupled weight decay, in \code{[0, 1]}; 0 turns it off.
 Applied to trainable parameters only, so frozen weights are not decayed.}
+
+\item{max_grad_norm}{Clip gradients by their global L2 norm before each
+optimizer step: \code{NULL}, \code{Inf} or 0 = off, otherwise a positive number.}
 }
 \value{
 List with elements `opt_ctx` and `lr_ud`

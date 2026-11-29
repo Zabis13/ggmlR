@@ -53,9 +53,13 @@ for (kind in c("functional", "sequential")) {
     RNGkind("L'Ecuyer-CMRG")
     set.seed(42L)
     seed_before <- get(".Random.seed", envir = globalenv())
+    # RNGkind() has 3 components in older R and 4 in newer (binomial kind), so
+    # compare against what it reports here rather than a hand-built vector.
+    kind_before <- RNGkind()
     invisible(ggml_predict(m, d$x, batch_size = 8L))
     invisible(ggml_evaluate(m, d$x, d$y, batch_size = 8L))
-    expect_identical(RNGkind(), c("L'Ecuyer-CMRG", old_kind[2], old_kind[3]))
+    expect_identical(RNGkind(), kind_before)
+    expect_identical(RNGkind()[1], "L'Ecuyer-CMRG")
     expect_identical(get(".Random.seed", envir = globalenv()), seed_before)
   })
 

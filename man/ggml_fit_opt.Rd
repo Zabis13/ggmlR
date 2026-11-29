@@ -20,7 +20,8 @@ ggml_fit_opt(
   callbacks = list(),
   silent = FALSE,
   loss_mask_ne0 = NULL,
-  weight_decay = 0
+  weight_decay = 0,
+  max_grad_norm = NULL
 )
 }
 \arguments{
@@ -71,6 +72,9 @@ Ignored by every other loss type.}
 
 \item{weight_decay}{Decoupled weight decay in \code{[0, 1]}, as for
 \code{\link{ggml_opt_init_for_fit}}; 0 turns it off.}
+
+\item{max_grad_norm}{Global-norm gradient clipping, as for
+\code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.}
 }
 \value{
 Data frame with columns epoch, train_loss, train_accuracy, val_loss, val_accuracy

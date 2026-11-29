@@ -443,6 +443,10 @@ ggml_unfreeze_bn_stats.default <- function(model, from = 1L, to = length(model$l
 #'   \code{$predict()} and its snapshots unless a call gives its own
 #'   \code{matmul_precision}; training is unaffected. See the precision section
 #'   of \code{\link{ggml_predict}}.
+#' @param max_grad_norm Clip gradients by their global L2 norm before every
+#'   optimizer step in \code{ggml_fit()} and a trainer: each gradient is scaled
+#'   by \code{min(1, max_grad_norm / (norm + 1e-6))}. \code{NULL} (the
+#'   default), \code{Inf} or 0 turn it off.
 #' @return The compiled model (invisibly).
 #' @export
 #' @examples
@@ -462,7 +466,8 @@ ggml_compile <- function(model, optimizer = "adam",
                           backend = "auto",
                           loss_weights = NULL,
                           weight_decay = 0,
-                          predict_precision = "default") {
+                          predict_precision = "default",
+                          max_grad_norm = NULL) {
   UseMethod("ggml_compile")
 }
 
@@ -647,7 +652,8 @@ ggml_compile.ggml_sequential_model <- function(model, optimizer = "adam",
                                                 backend = "auto",
                                                 loss_weights = NULL,
                                                 weight_decay = 0,
-                                                predict_precision = "default") {
+                                                predict_precision = "default",
+                                                max_grad_norm = NULL) {
   if (length(model$layers) == 0) {
     stop("Model has no layers. Add layers before compiling.")
   }
@@ -716,6 +722,9 @@ ggml_compile.ggml_sequential_model <- function(model, optimizer = "adam",
   model$compilation$loss <- loss
   model$compilation$metrics <- metrics
   model$compilation$weight_decay <- weight_decay
+  # Global-norm gradient clipping for ggml_fit / trainers; NULL = off.
+  model$compilation$max_grad_norm <-
+    if (nn_check_max_grad_norm(max_grad_norm) > 0) as.numeric(max_grad_norm) else NULL
   model$compilation$predict_precision <- predict_precision
   # Record requested vs actually-used backend so a silent "auto" -> CPU
   # fallback is inspectable later (see ggml_model_backend()).
@@ -1660,7 +1669,8 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
     callbacks = callbacks,
     silent = (verbose == 0),
     loss_mask_ne0 = loss_mask_ne0,
-    weight_decay = model$compilation$weight_decay %||% 0
+    weight_decay = model$compilation$weight_decay %||% 0,
+    max_grad_norm = model$compilation$max_grad_norm
   )
 
   # Store built layers (with trained weights)
@@ -2495,6 +2505,7 @@ ggml_save_model.ggml_sequential_model <- function(model, path) {
       loss      = model$compilation$loss,
       metrics   = model$compilation$metrics,
       weight_decay = model$compilation$weight_decay,
+      max_grad_norm = model$compilation$max_grad_norm,
       predict_precision = model$compilation$predict_precision
     ),
     version = NN_MODEL_FORMAT
@@ -2543,6 +2554,7 @@ ggml_save_model.ggml_functional_model <- function(model, path) {
       # multi-output model would silently retrain with every head weighted 1.
       loss_weights = model$compilation$loss_weights,
       weight_decay = model$compilation$weight_decay,
+      max_grad_norm = model$compilation$max_grad_norm,
       predict_precision = model$compilation$predict_precision
     ),
     node_weights_data = nw_data,
@@ -2631,6 +2643,7 @@ ggml_load_model <- function(path, backend = "auto") {
       backend   = backend,
       # NULL in files saved before weight_decay existed: off, as it was then.
       weight_decay = data$compilation$weight_decay %||% 0,
+      max_grad_norm = data$compilation$max_grad_norm,
       predict_precision = data$compilation$predict_precision %||% "default"
     )
     return(invisible(model))
@@ -2650,6 +2663,7 @@ ggml_load_model <- function(path, backend = "auto") {
       # single-head default.
       loss_weights = data$compilation$loss_weights,
       weight_decay = data$compilation$weight_decay %||% 0,
+      max_grad_norm = data$compilation$max_grad_norm,
       predict_precision = data$compilation$predict_precision %||% "default"
     )
 

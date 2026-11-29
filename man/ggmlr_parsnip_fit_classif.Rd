@@ -7,7 +7,9 @@
 ggmlr_parsnip_fit_classif(
   x,
   y,
-  hidden_layers = c(128L, 64L),
+  hidden_units = NULL,
+  n_layers = NULL,
+  hidden_layers = NULL,
   epochs = 10L,
   dropout = 0.2,
   activation = "relu",
@@ -20,6 +22,14 @@ ggmlr_parsnip_fit_classif(
   backend = "auto",
   seed = NULL,
   weight_decay = 0,
+  stop_iter = NULL,
+  rate_schedule = "none",
+  rate_decay = 1,
+  rate_reduction = 0.5,
+  rate_steps = 5L,
+  rate_largest = 0.1,
+  rate_step_size = 5L,
+  max_grad_norm = Inf,
   ...
 )
 }
@@ -28,7 +38,15 @@ ggmlr_parsnip_fit_classif(
 
 \item{y}{Factor of class labels.}
 
-\item{hidden_layers}{Integer vector of hidden layer widths.}
+\item{hidden_units}{Width of each hidden layer (`mlp(hidden_units =)`); a
+vector gives the layer widths directly. With `n_layers`, that many layers
+of this width.}
+
+\item{n_layers}{Number of hidden layers of `hidden_units` each (engine
+argument, tunable; dials object [ggml_n_layers()]).}
+
+\item{hidden_layers}{Integer vector of hidden layer widths; wins over
+`hidden_units`/`n_layers`. Default (all three unset): `c(128, 64)`.}
 
 \item{epochs}{Number of training epochs.}
 
@@ -36,7 +54,7 @@ ggmlr_parsnip_fit_classif(
 
 \item{activation}{Hidden activation, e.g. `"relu"`.}
 
-\item{learn_rate}{Optional learning rate (applied via callback).}
+\item{learn_rate}{Optional learning rate.}
 
 \item{batch_size}{Minibatch size.}
 
@@ -53,7 +71,22 @@ ggmlr_parsnip_fit_classif(
 \item{seed}{Optional integer RNG seed for reproducible weight init / training.}
 
 \item{weight_decay}{Decoupled weight decay passed to [ggml_compile()]
-(0 = none; the `penalty` of the linear-model engines).}
+(0 = none; `mlp(penalty =)` and the `penalty` of the linear-model engines).}
+
+\item{stop_iter}{Early stopping after this many epochs without improvement
+of the validation loss (training loss without a validation split); `NULL`
+= off. Same name as in brulee / dials.}
+
+\item{rate_schedule}{Learning-rate schedule: `"none"`, `"step"`,
+`"decay_time"`, `"decay_expo"`, `"cyclic"` (the dials values) or
+`"cosine"`, `"plateau"`.}
+
+\item{rate_decay, rate_reduction, rate_steps, rate_largest, rate_step_size}{Schedule parameters, named as in dials: `rate_decay` for the decay
+schedules, `rate_reduction`/`rate_steps` for step and plateau,
+`rate_largest`/`rate_step_size` for cyclic.}
+
+\item{max_grad_norm}{Clip gradients by global norm ([ggml_compile()]);
+`Inf` = off.}
 
 \item{...}{Unused.}
 }

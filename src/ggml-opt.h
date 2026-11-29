@@ -181,6 +181,13 @@ extern "C" {
 
         // only GGML_OPT_OPTIMIZER_TYPE_ADAMW needs m, v momenta per parameter tensor
         enum ggml_opt_optimizer_type optimizer;
+
+        // Gradient clipping by global norm (ggmlR extension). Before the
+        // optimizer step every gradient is divided by
+        //     max(1, (norm + 1e-6) / max_grad_norm),  norm = L2 norm of all gradients,
+        // i.e. scaled by min(1, max_grad_norm / (norm + 1e-6)), the formula
+        // ag_capture_step() uses. 0 (the default) turns it off.
+        float max_grad_norm;
     };
 
     // get parameters for an optimization context with defaults set where possible

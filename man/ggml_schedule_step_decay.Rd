@@ -21,6 +21,9 @@ Reduces LR by a factor every `step_size` epochs.
 Other callbacks: 
 \code{\link{ggml_callback_early_stopping}()},
 \code{\link{ggml_schedule_cosine_decay}()},
+\code{\link{ggml_schedule_cyclic}()},
+\code{\link{ggml_schedule_decay_expo}()},
+\code{\link{ggml_schedule_decay_time}()},
 \code{\link{ggml_schedule_reduce_on_plateau}()}
 }
 \concept{callbacks}

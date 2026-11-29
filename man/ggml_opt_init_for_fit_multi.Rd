@@ -14,7 +14,8 @@ ggml_opt_init_for_fit_multi(
   ctx_compute = NULL,
   inputs = NULL,
   outputs = NULL,
-  weight_decay = 0
+  weight_decay = 0,
+  max_grad_norm = NULL
 )
 }
 \arguments{
@@ -37,6 +38,8 @@ ggml_opt_init_for_fit_multi(
 \item{outputs}{List of output tensors, one per head}
 
 \item{weight_decay}{As for \code{ggml_opt_init_for_fit()}.}
+
+\item{max_grad_norm}{As for \code{ggml_opt_init_for_fit()}.}
 }
 \value{
 List with elements `opt_ctx` and `lr_ud`

@@ -717,9 +717,8 @@ ggml_layer_attention <- function(x, d_model, n_heads = 1L, causal = FALSE,
 #'   \code{4 * d_model}, the usual ratio.
 #' @param activation Feed-forward activation (default \code{"silu"}).
 #'   \code{"gelu"} is trainable too, so a model ported from a GELU-based
-#'   configuration keeps its activation. NB: \code{"hardsigmoid"} and
-#'   \code{"hardswish"} still have no backward rule in ggml -- the graph
-#'   builds, then training aborts.
+#'   configuration keeps its activation; so are \code{"hardsigmoid"} and
+#'   \code{"hardswish"}.
 #' @param norm \code{"rms"} (default) or \code{"layer"}: which normalization to
 #'   put in front of each sublayer.
 #' @param causal Logical: causal self-attention (default \code{FALSE}).
@@ -1140,6 +1139,7 @@ nn_functional_weight_elements <- function(node, parent_shapes) {
       nn_dense_fan_in(node, psh) * units + units    # kernel + bias
     },
     "embedding" = as.numeric(node$config$dim) * as.numeric(node$config$vocab_size),
+    "tab_features" = sum(as.numeric(node$config$dims) * as.numeric(node$config$cards)),
     "batch_norm" = 4 * fan_in,                     # gamma, beta, running mean/var
     "rms_norm"   = 2 * fan_in,                     # gamma + beta
     "layer_norm" = 2 * fan_in,                     # gamma + beta
@@ -1339,6 +1339,8 @@ nn_functional_output_shape <- function(node, parent_shapes) {
       }
     },
     "dropout" = parent_shapes[[1]],  # shape unchanged
+    # numeric columns as they are, each factor column replaced by its embedding
+    "tab_features" = as.integer(node$config$n_num + sum(node$config$dims)),
     "embedding" = {
       # input shape: c(seq_len) -> output: c(seq_len, dim).
       #
@@ -1958,6 +1960,51 @@ nn_build_functional_node <- function(node, built_tensors, built_shapes,
       list(tensor = out, weights = list(weight = E))
     },
 
+    # Tabular features with factor embeddings (internal; built by the tabular
+    # core, R/tabular_core.R). The single float32 input is [n_num + n_fac, N]:
+    # numeric columns first, then one column per factor holding its level code
+    # (0 = unknown / NA, 1..L the levels). Each code column is cast to int32 --
+    # CPY F32 -> I32, on the CPU and Vulkan -- and looks up its rows in its own
+    # embedding table [dim_j, card_j] (card_j = L_j + 1). The numeric block and
+    # the embeddings are concatenated along ne0: [n_num + sum(dim_j), N].
+    # One float input keeps this on the single-input fit path (the multi-input
+    # one is float32-only, so int32 index inputs could not be fed there).
+    # Gradients reach the tables through get_rows (GET_ROWS_BACK) and concat;
+    # the code path from the input needs none.
+    "tab_features" = {
+      parent_id <- node$parents[[1]]$id
+      input_t   <- built_tensors[[parent_id]]
+      n_num     <- as.integer(node$config$n_num)
+      cards     <- as.integer(node$config$cards)
+      dims      <- as.integer(node$config$dims)
+      nb1       <- ggml_tensor_nb(input_t)[2L]
+      esz       <- ggml_element_size(input_t)
+      nm        <- if (!is.null(node$config$name)) node$config$name else node$id
+
+      tabs <- list()
+      for (j in seq_along(cards)) {
+        key <- paste0("emb_", j)
+        tabs[[key]] <- if (!is.null(reuse_weights)) reuse_weights[[key]] else {
+          E <- ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, dims[j], cards[j])
+          ggml_set_name(E, paste0(nm, "_", key))
+          E
+        }
+      }
+
+      out <- if (n_num > 0L)
+        ggml_cont(ctx_compute, ggml_view_2d(ctx_compute, input_t, n_num, batch_size,
+                                            nb1, 0))
+      for (j in seq_along(cards)) {
+        col <- ggml_cont(ctx_compute, ggml_view_2d(ctx_compute, input_t, 1L, batch_size,
+                                                   nb1, (n_num + j - 1L) * esz))
+        idx <- ggml_cast(ctx_compute, ggml_reshape_1d(ctx_compute, col, batch_size),
+                         GGML_TYPE_I32)
+        emb <- ggml_get_rows(ctx_compute, tabs[[j]], idx)          # [dim_j, N]
+        out <- if (is.null(out)) emb else ggml_concat(ctx_compute, out, emb, 0L)
+      }
+      list(tensor = out, weights = tabs)
+    },
+
     "positional_embedding" = {
       parent_id <- node$parents[[1]]$id
       input_t   <- built_tensors[[parent_id]]
@@ -2399,6 +2446,23 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
       }
       if (is_shareable) initialized_layer_ids <- c(initialized_layer_ids, layer_id)
 
+    } else if (node$node_type == "tab_features") {
+      # One table per factor; row 0 (the unknown / NA level) starts at zero,
+      # the rest small uniform like the embedding layer.
+      for (key in names(w)) {
+        if (!is.null(sw[[key]])) {
+          ggml_backend_tensor_set_data(w[[key]], ggml_backend_tensor_get_data(sw[[key]]))
+        } else if (!is.null(swd[[key]])) {
+          ggml_backend_tensor_set_data(w[[key]], swd[[key]])
+        } else {
+          d <- ggml_tensor_shape(w[[key]])[1L]
+          v <- runif(ggml_nelements(w[[key]]), -0.05, 0.05)
+          v[seq_len(d)] <- 0
+          ggml_backend_tensor_set_data(w[[key]], v)
+        }
+        if (trainable) ggml_set_param(w[[key]])
+      }
+
     } else if (node$node_type == "embedding") {
       if (!is.null(sw$weight)) {
         ggml_backend_tensor_set_data(w$weight, ggml_backend_tensor_get_data(sw$weight))
@@ -2577,7 +2641,8 @@ ggml_compile.ggml_functional_model <- function(model,
                                                 backend = "auto",
                                                 loss_weights = NULL,
                                                 weight_decay = 0,
-                                                predict_precision = "default") {
+                                                predict_precision = "default",
+                                                max_grad_norm = NULL) {
   nn_validate_compilation(optimizer, loss, metrics)
   weight_decay <- nn_check_weight_decay(weight_decay)
   predict_precision <- nn_check_precision(predict_precision, "predict_precision")
@@ -2642,6 +2707,9 @@ ggml_compile.ggml_functional_model <- function(model,
   model$compilation$loss_spec    <- loss_spec
   model$compilation$loss_weights <- loss_weights
   model$compilation$weight_decay <- weight_decay
+  # Global-norm gradient clipping for ggml_fit / trainers; NULL = off.
+  model$compilation$max_grad_norm <-
+    if (nn_check_max_grad_norm(max_grad_norm) > 0) as.numeric(max_grad_norm) else NULL
   model$compilation$predict_precision <- predict_precision
   model$compilation$output_names <- output_names
   # Record requested vs actually-used backend so a silent "auto" -> CPU
@@ -3185,7 +3253,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         shuffle_all    = shuffle_all,
         callbacks      = callbacks,
         silent         = (verbose == 0L),
-        weight_decay   = model$compilation$weight_decay %||% 0
+        weight_decay   = model$compilation$weight_decay %||% 0,
+        max_grad_norm   = model$compilation$max_grad_norm
       )
       train_loss_vec <- history_raw$train_loss
       train_acc_vec  <- history_raw$train_accuracy
@@ -3217,7 +3286,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         shuffle_all    = shuffle_all,
         callbacks      = callbacks,
         silent         = (verbose == 0L),
-        weight_decay   = model$compilation$weight_decay %||% 0
+        weight_decay   = model$compilation$weight_decay %||% 0,
+        max_grad_norm   = model$compilation$max_grad_norm
       )
       train_loss_vec <- history_raw$train_loss
       train_acc_vec  <- history_raw$train_accuracy
@@ -3237,7 +3307,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         ctx_compute = graph_info$ctx_compute,
         inputs      = fit_input,
         outputs     = fit_output,
-        weight_decay = model$compilation$weight_decay %||% 0
+        weight_decay = model$compilation$weight_decay %||% 0,
+        max_grad_norm = model$compilation$max_grad_norm
       )
       opt_ctx <- init_info$opt_ctx
 
@@ -3367,7 +3438,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         ctx_compute  = graph_info$ctx_compute,
         inputs       = graph_info$inputs[[1L]],
         outputs      = graph_info$outputs,
-        weight_decay = model$compilation$weight_decay %||% 0
+        weight_decay = model$compilation$weight_decay %||% 0,
+        max_grad_norm = model$compilation$max_grad_norm
       )
     } else {
       labels_offs <- 0
@@ -3379,7 +3451,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         ctx_compute = graph_info$ctx_compute,
         inputs      = graph_info$inputs[[1L]],
         outputs     = fit_output,
-        weight_decay = model$compilation$weight_decay %||% 0
+        weight_decay = model$compilation$weight_decay %||% 0,
+        max_grad_norm = model$compilation$max_grad_norm
       )
     }
     opt_ctx      <- init_info$opt_ctx

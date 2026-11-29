@@ -236,6 +236,8 @@
 #' @param callbacks List of callback lists, as for \code{\link{ggml_fit_opt}}
 #' @param silent Suppress per-epoch messages
 #' @param loss_mask_ne0 Width of the per-output loss mask, or NULL
+#' @param max_grad_norm Global-norm gradient clipping, as for
+#'   \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.
 #' @param weight_decay Decoupled weight decay in \code{[0, 1]}, as for
 #'   \code{\link{ggml_opt_init_for_fit}}; 0 turns it off.
 #' @return A history data frame, one row per epoch, as
@@ -255,7 +257,8 @@ ggml_fit_opt_gen <- function(sched, ctx_compute, inputs, outputs, generator,
                              callbacks   = list(),
                              silent      = FALSE,
                              loss_mask_ne0 = NULL,
-                             weight_decay = 0) {
+                             weight_decay = 0,
+                             max_grad_norm = NULL) {
 
   if (!is.function(generator)) {
     stop("'generator' must be a function of no arguments returning one batch, ",
@@ -300,7 +303,8 @@ ggml_fit_opt_gen <- function(sched, ctx_compute, inputs, outputs, generator,
   ctx_list <- ggml_opt_init_for_fit(
     sched, loss_type, optimizer, opt_period,
     ctx_compute, inputs, outputs, loss_mask_ne0,
-    weight_decay = weight_decay
+    weight_decay = weight_decay,
+    max_grad_norm = max_grad_norm
   )
   opt_ctx <- ctx_list$opt_ctx
   lr_ud   <- ctx_list$lr_ud
@@ -586,7 +590,8 @@ ggml_fit_generator <- function(model, generator, steps_per_epoch = NULL,
     nbatch_logical = batch_size,
     callbacks = callbacks,
     silent = (verbose == 0),
-    weight_decay = model$compilation$weight_decay %||% 0
+    weight_decay = model$compilation$weight_decay %||% 0,
+    max_grad_norm = model$compilation$max_grad_norm
   )
 
   model <- nn_store_trained_weights(model, graph_info)

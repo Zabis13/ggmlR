@@ -14,7 +14,8 @@
   backend = "auto",
   loss_weights = NULL,
   weight_decay = 0,
-  predict_precision = "default"
+  predict_precision = "default",
+  max_grad_norm = NULL
 )
 
 ggml_compile(
@@ -25,7 +26,8 @@ ggml_compile(
   backend = "auto",
   loss_weights = NULL,
   weight_decay = 0,
-  predict_precision = "default"
+  predict_precision = "default",
+  max_grad_norm = NULL
 )
 
 \method{ggml_compile}{ggml_sequential_model}(
@@ -36,7 +38,8 @@ ggml_compile(
   backend = "auto",
   loss_weights = NULL,
   weight_decay = 0,
-  predict_precision = "default"
+  predict_precision = "default",
+  max_grad_norm = NULL
 )
 }
 \arguments{
@@ -77,6 +80,11 @@ or \code{"f32"}. Used by \code{\link{ggml_predict}}, a trainer's
 \code{$predict()} and its snapshots unless a call gives its own
 \code{matmul_precision}; training is unaffected. See the precision section
 of \code{\link{ggml_predict}}.}
+
+\item{max_grad_norm}{Clip gradients by their global L2 norm before every
+optimizer step in \code{ggml_fit()} and a trainer: each gradient is scaled
+by \code{min(1, max_grad_norm / (norm + 1e-6))}. \code{NULL} (the
+default), \code{Inf} or 0 turn it off.}
 }
 \value{
 The compiled model (invisibly).

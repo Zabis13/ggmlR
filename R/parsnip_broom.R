@@ -124,7 +124,7 @@ glance.ggmlr_parsnip_model <- function(x, ...) {
   } else NA_real_
 
   tibble::tibble(
-    mode         = x$mode %||% NA_character_,
+    mode         = x[["mode"]] %||% NA_character_,
     n_features   = as.integer(x$n_features %||% NA_integer_),
     n_layers     = length(model$layers),
     total_params = as.integer(total_params),
@@ -164,7 +164,7 @@ glance.ggmlr_parsnip_model <- function(x, ...) {
 augment.ggmlr_parsnip_model <- function(x, new_data, ...) {
   out <- tibble::as_tibble(new_data)
 
-  preds <- if (identical(x$mode, "classification")) {
+  preds <- if (identical(x[["mode"]], "classification")) {
     c(predict(x, new_data = new_data, type = "class"),
       predict(x, new_data = new_data, type = "prob"))
   } else {

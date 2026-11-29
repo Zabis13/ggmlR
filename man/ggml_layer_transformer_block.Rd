@@ -32,9 +32,8 @@ dimension and be divisible by \code{n_heads}.}
 
 \item{activation}{Feed-forward activation (default \code{"silu"}).
 \code{"gelu"} is trainable too, so a model ported from a GELU-based
-configuration keeps its activation. NB: \code{"hardsigmoid"} and
-\code{"hardswish"} still have no backward rule in ggml -- the graph
-builds, then training aborts.}
+configuration keeps its activation; so are \code{"hardsigmoid"} and
+\code{"hardswish"}.}
 
 \item{norm}{\code{"rms"} (default) or \code{"layer"}: which normalization to
 put in front of each sublayer.}

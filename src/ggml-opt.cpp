@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -122,6 +123,7 @@ struct ggml_opt_context {
 
     int64_t iter               = 1;
     int32_t opt_period         = 1;
+    float   max_grad_norm      = 0.0f; // ggmlR: global-norm gradient clipping, 0 = off
     int32_t opt_i              = 0;
     bool    loss_per_datapoint = false;
 
@@ -457,6 +459,7 @@ struct ggml_opt_params ggml_opt_default_params(
         /*get_opt_pars    =*/ ggml_opt_get_default_optimizer_params,
         /*get_opt_pars_ud =*/ nullptr,
         /*optimizer       =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
+        /*max_grad_norm   =*/ 0.0f,
     };
 }
 
@@ -1015,9 +1018,40 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     ggml_set_input(adamw_params);
     const char * optimizer_name = ggml_opt_optimizer_name(opt_ctx->optimizer);
     ggml_format_name(adamw_params, "%s_params", optimizer_name);
+
+    // ggmlR extension: gradient clipping by global norm. One scalar
+    //     clip_r = max(1, (sqrt(sum over params of sum(g^2)) + 1e-6) / max_grad_norm)
+    // and every gradient is divided by it before its optimizer step, i.e. scaled
+    // by min(1, max_grad_norm / (norm + 1e-6)) -- branch-free, the formula of
+    // ag_capture_step(). Built from SQR / SUM / ADD / SQRT / SCALE / CLAMP / DIV,
+    // so CPU and Vulkan run it without a new kernel.
+    struct ggml_tensor * clip_r = nullptr;
+    if (opt_ctx->max_grad_norm > 0.0f) {
+        struct ggml_tensor * sumsq = nullptr;
+        for (int i = opt_ctx->gf->n_nodes-1; i >= 0; --i) {
+            struct ggml_tensor * node = opt_ctx->gb_opt->nodes[i];
+            struct ggml_tensor * grad = ggml_graph_get_grad(opt_ctx->gb_opt, node);
+            if (grad && (node->flags & GGML_TENSOR_FLAG_PARAM)) {
+                struct ggml_tensor * s = ggml_sum(opt_ctx->ctx_compute,
+                                                  ggml_sqr(opt_ctx->ctx_compute, grad));
+                sumsq = sumsq ? ggml_add(opt_ctx->ctx_compute, sumsq, s) : s;
+            }
+        }
+        if (sumsq) {
+            const float inv = 1.0f / opt_ctx->max_grad_norm;
+            struct ggml_tensor * r = ggml_scale_bias(opt_ctx->ctx_compute,
+                ggml_sqrt(opt_ctx->ctx_compute, sumsq), inv, 1e-6f * inv);
+            clip_r = ggml_clamp(opt_ctx->ctx_compute, r, 1.0f, FLT_MAX);
+            ggml_set_name(clip_r, "ggmlr_grad_clip_r");
+        }
+    }
+
     for (int i = opt_ctx->gf->n_nodes-1; i >= 0; --i) {
         struct ggml_tensor * node = opt_ctx->gb_opt->nodes[i];
         struct ggml_tensor * grad = ggml_graph_get_grad(opt_ctx->gb_opt, node);
+        if (grad && clip_r && (node->flags & GGML_TENSOR_FLAG_PARAM)) {
+            grad = ggml_div(opt_ctx->ctx_compute, grad, clip_r);
+        }
 
         if (grad && (node->flags & GGML_TENSOR_FLAG_PARAM)) {
             struct ggml_tensor * m = nullptr;
@@ -1124,6 +1158,7 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     result->get_opt_pars     = params.get_opt_pars;
     result->get_opt_pars_ud  = params.get_opt_pars_ud;
     result->optimizer        = params.optimizer;
+    result->max_grad_norm    = params.max_grad_norm;
 
     GGML_ASSERT(result->opt_period >= 1);
 

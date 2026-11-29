@@ -321,7 +321,8 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
   ctx_list <- ggml_opt_init_for_fit(
     model$compilation$sched, loss_type, optimizer_type, opt_period,
     graph_info$ctx_compute, in_tensor, out_tensor, w_ne0,
-    weight_decay = weight_decay %||% model$compilation$weight_decay %||% 0
+    weight_decay = weight_decay %||% model$compilation$weight_decay %||% 0,
+    max_grad_norm = model$compilation$max_grad_norm
   )
 
   # One result object, reset per step: ggml_opt_result_* accumulate over

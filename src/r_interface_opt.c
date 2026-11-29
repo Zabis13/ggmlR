@@ -1327,7 +1327,7 @@ static void r_opt_lr_userdata_finalizer(SEXP ptr) {
 SEXP R_ggml_opt_init_for_fit(SEXP sched_ptr, SEXP loss_type, SEXP optimizer_type,
                               SEXP opt_period, SEXP ctx_compute_ptr,
                               SEXP inputs_ptr, SEXP outputs_ptr,
-                              SEXP loss_mask_ne0) {
+                              SEXP loss_mask_ne0, SEXP max_grad_norm) {
     ggml_backend_sched_t sched = (ggml_backend_sched_t)R_ExternalPtrAddr(sched_ptr);
     if (sched == NULL) error("Invalid scheduler pointer");
 
@@ -1335,6 +1335,8 @@ SEXP R_ggml_opt_init_for_fit(SEXP sched_ptr, SEXP loss_type, SEXP optimizer_type
     struct ggml_opt_params params = ggml_opt_default_params(sched, lt);
     params.optimizer = (enum ggml_opt_optimizer_type)asInteger(optimizer_type);
     params.opt_period = asInteger(opt_period);
+    // Global-norm gradient clipping (ggmlR extension in ggml-opt); 0 = off.
+    params.max_grad_norm = (float) asReal(max_grad_norm);
     // 0 keeps the per-datapoint weighted-MSE layout; a head's ne[0] selects
     // the per-output mask. Validated against outputs->ne[0] in ggml_opt_build.
     if (loss_mask_ne0 != R_NilValue) {
@@ -1391,7 +1393,8 @@ SEXP R_ggml_opt_init_for_fit(SEXP sched_ptr, SEXP loss_type, SEXP optimizer_type
 // loss types, head weights and the offset of each head inside a label row.
 SEXP R_ggml_opt_init_for_fit_multi(SEXP sched_ptr, SEXP loss_types, SEXP loss_weights,
                                    SEXP labels_offs, SEXP optimizer_type, SEXP opt_period,
-                                   SEXP ctx_compute_ptr, SEXP inputs_ptr, SEXP outputs_list) {
+                                   SEXP ctx_compute_ptr, SEXP inputs_ptr, SEXP outputs_list,
+                                   SEXP max_grad_norm) {
     ggml_backend_sched_t sched = (ggml_backend_sched_t) r_ptr_required(sched_ptr, "scheduler");
 
     if (TYPEOF(outputs_list) != VECSXP) {
@@ -1432,6 +1435,7 @@ SEXP R_ggml_opt_init_for_fit_multi(SEXP sched_ptr, SEXP loss_types, SEXP loss_we
     struct ggml_opt_params params = ggml_opt_default_params_multi(sched, n_head, lts, lws);
     params.optimizer  = (enum ggml_opt_optimizer_type) asInteger(optimizer_type);
     params.opt_period = asInteger(opt_period);
+    params.max_grad_norm = (float) asReal(max_grad_norm);
 
     if (ctx_compute_ptr != R_NilValue)
         params.ctx_compute = (struct ggml_context *) r_ptr_required(ctx_compute_ptr, "compute context");
