@@ -420,6 +420,25 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, s, 0.0, false));
             }
         } break;
+        // DIVERGENCE from upstream (ggmlR): no backward for CLAMP upstream, so a clamp in
+        // a trainable graph aborted in ggml_build_backward_expand. The gradient
+        // passes through where min <= x <= max (PyTorch convention) and is zero
+        // outside. The mask is built from existing ops so every backend that
+        // runs STEP and SCALE (bias) can run it; +-Inf bounds work as well.
+        case GGML_OP_CLAMP: {
+            if (src0_needs_grads) {
+                float cmin;
+                float cmax;
+                memcpy(&cmin, (const float *) tensor->op_params + 0, sizeof(float));
+                memcpy(&cmax, (const float *) tensor->op_params + 1, sizeof(float));
+                // ge_min = 1 - step(min - x),  le_max = 1 - step(x - max)
+                struct ggml_tensor * ge_min = ggml_scale_bias(ctx,
+                    ggml_step(ctx, ggml_scale_bias(ctx, src0, -1.0f,  cmin)), -1.0f, 1.0f);
+                struct ggml_tensor * le_max = ggml_scale_bias(ctx,
+                    ggml_step(ctx, ggml_scale_bias(ctx, src0,  1.0f, -cmax)), -1.0f, 1.0f);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_mul(ctx, ge_min, le_max)));
+            }
+        } break;
         case GGML_OP_SET: {
             const size_t nb1    = ((const int32_t *) tensor->op_params)[0];
             const size_t nb2    = ((const int32_t *) tensor->op_params)[1];
@@ -1027,6 +1046,26 @@ static void ggml_compute_backward(
                 case GGML_UNARY_OP_GELU: {
                     if (src0_needs_grads) {
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_gelu_back(ctx, grad, src0));
+                    }
+                } break;
+                // DIVERGENCE from upstream (ggmlR): no backward for HARDSIGMOID /
+                // HARDSWISH. hsig(x) = clamp((x + 3) / 6, 0, 1), so
+                //   hsig'(x)  = 1/6 on (-3, 3), 0 elsewhere
+                //   hswish(x) = x * hsig(x)  ->  hswish'(x) = hsig(x) + x * hsig'(x)
+                //             = 0 (x <= -3), (2x + 3) / 6 (-3 < x < 3), 1 (x >= 3)
+                // Built from STEP / SCALE (bias) / MUL / ADD, no new kernel.
+                case GGML_UNARY_OP_HARDSIGMOID:
+                case GGML_UNARY_OP_HARDSWISH: {
+                    if (src0_needs_grads) {
+                        // mask6 = step(x + 3) * step(3 - x) / 6
+                        struct ggml_tensor * mask6 = ggml_scale(ctx, ggml_mul(ctx,
+                            ggml_step(ctx, ggml_scale_bias(ctx, src0,  1.0f, 3.0f)),
+                            ggml_step(ctx, ggml_scale_bias(ctx, src0, -1.0f, 3.0f))), 1.0f/6.0f);
+                        struct ggml_tensor * dydx = mask6;
+                        if (ggml_get_unary_op(tensor) == GGML_UNARY_OP_HARDSWISH) {
+                            dydx = ggml_add(ctx, ggml_hardsigmoid(ctx, src0), ggml_mul(ctx, src0, mask6));
+                        }
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, dydx));
                     }
                 } break;
                 default: {

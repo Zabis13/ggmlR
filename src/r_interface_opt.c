@@ -501,6 +501,17 @@ SEXP R_ggml_opt_invalidate_alloc(SEXP opt_ctx_ptr) {
     return R_NilValue;
 }
 
+// The tensor called `name` in the graph opt_ctx last computed (a copy of the
+// caller's graph under static graphs; see ggml_opt_graph_tensor()). NULL when
+// no such tensor -- e.g. before the first step.
+SEXP R_ggml_opt_graph_tensor(SEXP opt_ctx_ptr, SEXP name) {
+    ggml_opt_context_t opt_ctx = (ggml_opt_context_t) r_ptr_required(opt_ctx_ptr, "optimizer context");
+    if (!isString(name) || LENGTH(name) != 1) error("'name' must be a single string");
+    struct ggml_tensor * t = ggml_opt_graph_tensor(opt_ctx, CHAR(STRING_ELT(name, 0)));
+    if (t == NULL) return R_NilValue;
+    return R_MakeExternalPtr(t, R_NilValue, R_NilValue);
+}
+
 SEXP R_ggml_opt_labels_i(SEXP opt_ctx_ptr, SEXP ihead) {
     return r_opt_head_tensor(opt_ctx_ptr, ihead, ggml_opt_labels_i, "labels");
 }

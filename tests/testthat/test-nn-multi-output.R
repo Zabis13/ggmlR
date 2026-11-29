@@ -893,3 +893,35 @@ test_that("malformed multi-output validation_data is rejected, not aborted", {
   expect_error(fit_with(list(nope = dv$ya, head_b = dv$yb)),
                "do not match model outputs")
 })
+
+test_that("multi-output history has no aggregate accuracy, only per-head", {
+  # The aggregate used to be head 0's accuracy under the model-wide name.
+  # As in Keras, a multi-output model reports accuracy per head only.
+  d <- make_xy()
+  ya_onehot <- cbind(as.numeric(d$ya[, 1] > 1), as.numeric(d$ya[, 1] <= 1))
+
+  set.seed(1L)
+  m <- build_two_head(units_a = 2L, act_a = "softmax")
+  m <- ggml_compile(m, loss = list(head_a = "categorical_crossentropy",
+                                   head_b = "mse"),
+                    backend = "cpu")
+  seen <- character(0)
+  cb <- list(on_epoch_end = function(epoch, logs, state) seen <<- names(logs))
+  m <- ggml_fit(m, d$x, list(head_a = ya_onehot, head_b = d$yb),
+                epochs = 3L, batch_size = 16L, validation_split = 0.25,
+                verbose = 0L, callbacks = list(cb))
+  h <- m$history
+
+  expect_null(h$train_accuracy)
+  expect_null(h$val_accuracy)
+  expect_false(any(c("train_accuracy", "val_accuracy") %in% names(h)))
+  expect_length(h$train_head_a_accuracy, 3L)
+  expect_false(any(c("train_accuracy", "val_accuracy") %in% seen))
+  expect_true("train_head_a_accuracy" %in% seen)
+  # print/plot must not fail without the aggregate columns
+  expect_output(print(h), "Final train loss")
+  pdf(NULL); on.exit(dev.off(), add = TRUE)
+  expect_silent(plot(h))
+
+  cleanup_mo_model(m)
+})

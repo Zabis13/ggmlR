@@ -668,7 +668,9 @@ ggml_opt_fit <- function(sched, ctx_compute, inputs, outputs, dataset,
 #' @param nbatch_logical Logical batch size
 #' @param val_split Fraction of the data used for validation
 #' @param silent Suppress progress output
-#' @return Named list with train_loss, train_accuracy, val_loss, val_accuracy,
+#' @return Named list with train_loss, val_loss (plus train_accuracy and
+#'   val_accuracy for a single head only -- several heads have no aggregate
+#'   accuracy),
 #'   head_loss (a nepoch x nhead matrix of unweighted per-head losses) and
 #'   head_accuracy (same shape; NA for heads whose loss is not cross-entropy)
 #' @seealso \code{\link{ggml_fit_opt_multi}}, which this wraps and which adds
@@ -698,12 +700,16 @@ ggml_opt_fit_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
     callbacks = list(), silent = silent
   )
 
-  list(train_loss     = hist$train_loss,
-       train_accuracy = hist$train_accuracy,
-       val_loss       = hist$val_loss,
-       val_accuracy   = hist$val_accuracy,
-       head_loss      = attr(hist, "head_loss"),
-       head_accuracy  = attr(hist, "head_accuracy"))
+  # With several heads there is no aggregate accuracy (see ggml_fit_opt_multi):
+  # the train_accuracy / val_accuracy entries are absent, head_accuracy holds
+  # the per-head values.
+  res <- list(train_loss     = hist$train_loss,
+              train_accuracy = hist$train_accuracy,
+              val_loss       = hist$val_loss,
+              val_accuracy   = hist$val_accuracy,
+              head_loss      = attr(hist, "head_loss"),
+              head_accuracy  = attr(hist, "head_accuracy"))
+  Filter(Negate(is.null), res)
 }
 
 #' @rdname ggml_opt_dataset
@@ -1146,7 +1152,8 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
 #'   epoch), `on_epoch_begin(epoch, logs, state)` and/or
 #'   `on_epoch_end(epoch, logs, state)`. `state` is a mutable environment with
 #'   `stop`, `lr_ud` and `nepoch`. `logs` carries the aggregate metrics
-#'   (`train_loss`, `train_accuracy`, `val_loss`, `val_accuracy`) and, for each
+#'   (`train_loss`, `val_loss`, and with a single head also `train_accuracy`,
+#'   `val_accuracy` -- several heads have no aggregate accuracy) and, for each
 #'   head, `train_<head>_loss`, `train_<head>_accuracy`, `val_<head>_loss` and
 #'   `val_<head>_accuracy` -- so a scheduler or early stopping can monitor one
 #'   head rather than the total. Both phases are prefixed, so a head named
@@ -1157,7 +1164,8 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
 #' @param weight_decay Decoupled weight decay in \code{[0, 1]}, as for
 #'   \code{\link{ggml_opt_init_for_fit}}; 0 turns it off.
 #' @return Data frame with columns epoch, train_loss, train_accuracy, val_loss,
-#'   val_accuracy -- one row per epoch actually run, so a callback that stops
+#'   val_accuracy (with several heads only epoch, train_loss, val_loss: there is
+#'   no aggregate accuracy) -- one row per epoch actually run, so a callback that stops
 #'   early shortens it. The per-head metrics come as attributes rather than
 #'   columns, since they are matrices, each [nepoch_run x n_head] with columns
 #'   named after the heads: \code{attr(h, "head_loss")},
@@ -1275,6 +1283,13 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
   state$nepoch <- nepoch
 
   hist <- vector("list", nepoch)
+  # With several heads there is no aggregate accuracy, as in Keras: the result's
+  # accuracy reads head 0 only, so reporting it as "train_accuracy" passed one
+  # head off as the whole model. Only the per-head train_<head>_accuracy keys
+  # remain; the aggregate loss stays (it is the optimized weighted sum).
+  multi_head <- n_head > 1L
+  agg_keys <- if (multi_head) c("train_loss", "val_loss") else
+    c("train_loss", "train_accuracy", "val_loss", "val_accuracy")
   # [epoch x head], columns named after the heads. Validation matrices stay
   # all-NA when val_split is 0.
   new_head_mat <- function() {
@@ -1318,19 +1333,18 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
                    callback_eval  = cb_progress)
 
     train_loss_res <- ggml_opt_result_loss(result_train)
-    train_acc_res  <- ggml_opt_result_accuracy(result_train)
-
-    logs$train_loss     <- train_loss_res[["loss"]]
-    logs$train_accuracy <- train_acc_res[["accuracy"]]
+    logs$train_loss <- train_loss_res[["loss"]]
+    if (!multi_head)
+      logs$train_accuracy <- ggml_opt_result_accuracy(result_train)[["accuracy"]]
 
     if (val_split > 0) {
       val_loss_res <- ggml_opt_result_loss(result_eval)
-      val_acc_res  <- ggml_opt_result_accuracy(result_eval)
-      logs$val_loss     <- val_loss_res[["loss"]]
-      logs$val_accuracy <- val_acc_res[["accuracy"]]
+      logs$val_loss <- val_loss_res[["loss"]]
+      if (!multi_head)
+        logs$val_accuracy <- ggml_opt_result_accuracy(result_eval)[["accuracy"]]
     } else {
-      logs$val_loss     <- NA_real_
-      logs$val_accuracy <- NA_real_
+      logs$val_loss <- NA_real_
+      if (!multi_head) logs$val_accuracy <- NA_real_
     }
 
     # Per-head metrics, for the history matrices and for `logs`, so a callback
@@ -1364,15 +1378,19 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
     # The data frame keeps only the aggregate columns -- the per-head metrics
     # are matrices and ride as attributes -- so `hist` is built from the
     # aggregates rather than from all of `logs`.
-    hist[[epoch]] <- c(epoch = epoch, logs[c("train_loss", "train_accuracy",
-                                             "val_loss", "val_accuracy")])
+    hist[[epoch]] <- c(epoch = epoch, logs[agg_keys])
     epochs_run    <- epoch
 
     if (!silent) {
-      message(sprintf("  train_loss=%.4f  train_acc=%.4f  val_loss=%s  val_acc=%s",
-                      logs$train_loss, logs$train_accuracy,
-                      if (is.na(logs$val_loss)) "NA" else sprintf("%.4f", logs$val_loss),
-                      if (is.na(logs$val_accuracy)) "NA" else sprintf("%.4f", logs$val_accuracy)))
+      fmt_na <- function(v) if (is.na(v)) "NA" else sprintf("%.4f", v)
+      if (multi_head) {
+        message(sprintf("  train_loss=%.4f  val_loss=%s",
+                        logs$train_loss, fmt_na(logs$val_loss)))
+      } else {
+        message(sprintf("  train_loss=%.4f  train_acc=%.4f  val_loss=%s  val_acc=%s",
+                        logs$train_loss, logs$train_accuracy,
+                        fmt_na(logs$val_loss), fmt_na(logs$val_accuracy)))
+      }
     }
 
     for (cb in callbacks) {
@@ -1388,6 +1406,7 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
     empty <- data.frame(epoch = integer(0), train_loss = numeric(0),
                         train_accuracy = numeric(0), val_loss = numeric(0),
                         val_accuracy = numeric(0))
+    empty <- empty[c("epoch", agg_keys)]
     none <- matrix(NA_real_, nrow = 0, ncol = n_head,
                    dimnames = list(NULL, head_names))
     attr(empty, "head_loss")         <- none

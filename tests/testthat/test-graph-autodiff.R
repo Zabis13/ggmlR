@@ -161,3 +161,43 @@ test_that("gradients match a numeric gradient through a chain of ops", {
 
   expect_equal(analytic, numeric_g, tolerance = 1e-3)
 })
+
+# Backward of CLAMP / HARDSIGMOID / HARDSWISH (ggmlR additions; upstream aborts
+# in ggml_build_backward_expand). Test points avoid the kinks where the
+# derivative is not defined.
+graph_grad_1d <- function(x_v, f) {
+  ctx <- ggml_init(16 * 1024 * 1024)
+  on.exit(ggml_free(ctx))
+  a <- ggml_new_tensor_1d(ctx, GGML_TYPE_F32, length(x_v))
+  ggml_set_f32(a, x_v)
+  ggml_set_param(a)
+  loss <- ggml_sum(ctx, f(ctx, a))
+  ggml_set_loss(loss)
+  graph <- ggml_build_forward_expand_grads(ctx, loss)
+  ggml_build_backward_expand(ctx, graph)
+  ggml_graph_reset(graph)
+  ggml_graph_compute(ctx, graph)
+  ggml_get_f32(ggml_graph_get_grad(graph, a))
+}
+
+test_that("d(sum(clamp(a, lo, hi)))/da is 1 inside [lo, hi], 0 outside", {
+  x <- c(-3, -1.5, -0.5, 0.5, 1.5, 2.5, 4)
+  g <- graph_grad_1d(x, function(ctx, a) ggml_clamp(ctx, a, -1, 2))
+  expect_equal(g, as.numeric(x >= -1 & x <= 2), tolerance = 1e-6)
+  # one-sided clamp with an infinite bound
+  g <- graph_grad_1d(x, function(ctx, a) ggml_clamp(ctx, a, 0, Inf))
+  expect_equal(g, as.numeric(x >= 0), tolerance = 1e-6)
+})
+
+test_that("d(sum(hardsigmoid(a)))/da is 1/6 on (-3, 3), 0 outside", {
+  x <- c(-5, -3.5, -2, -0.5, 0.7, 2.9, 3.5, 6)
+  g <- graph_grad_1d(x, ggml_hardsigmoid)
+  expect_equal(g, ifelse(x > -3 & x < 3, 1 / 6, 0), tolerance = 1e-6)
+})
+
+test_that("d(sum(hardswish(a)))/da is 0 / (2x + 3) / 6 / 1", {
+  x <- c(-5, -3.5, -2, -0.5, 0.7, 2.9, 3.5, 6)
+  g <- graph_grad_1d(x, ggml_hardswish)
+  ref <- ifelse(x <= -3, 0, ifelse(x >= 3, 1, (2 * x + 3) / 6))
+  expect_equal(g, ref, tolerance = 1e-5)
+})

@@ -11,6 +11,14 @@
 #' pipe (\code{|>}) operators.
 #'
 #' @return A ggml_sequential_model object
+#' @details The model draws one \code{init_seed} from the global RNG when it is
+#'   created, and every set of initial weights (each \code{ggml_predict()} or
+#'   \code{ggml_evaluate()} before training, and the start of the first
+#'   \code{ggml_fit()}) is generated from it, leaving the global RNG as it was.
+#'   An untrained model therefore predicts the same on every call. Call
+#'   \code{set.seed()} before creating the model to make its initial weights
+#'   reproducible. The seed is saved by \code{ggml_save_model()}; a plain copy
+#'   of a model shares it, so copies start from the same weights.
 #' @export
 #' @examples
 #' \dontrun{
@@ -27,6 +35,8 @@ ggml_model_sequential <- function() {
     layers = list(),
     input_shape = NULL,
     compiled = FALSE,
+    # Seed for the initial weights (see nn_new_init_seed in nn_layers.R).
+    init_seed = nn_new_init_seed(),
     compilation = list(
       ctx_weights = NULL,
       backend = NULL,
@@ -300,9 +310,7 @@ ggml_unfreeze_weights.ggml_functional_model <- function(model,
 #' running statistics are still recalibrated after \code{ggml_fit()}.
 #'
 #' The fixed state is saved by \code{\link{ggml_save_model}}. Only sequential
-#' models carry running statistics; the functional \code{batch_norm} is a
-#' per-sample RMS normalization (see \code{\link{ggml_layer_batch_norm}}),
-#' already independent of the batch, and is refused with a message.
+#' models are supported for now; a functional model is refused with a message.
 #'
 #' @inheritParams ggml_freeze_weights
 #' @return The model with the selected batch-norm layers changed. Selected
@@ -346,9 +354,9 @@ ggml_unfreeze_bn_stats.ggml_sequential_model <- function(model, from = 1L,
   nn_set_bn_stats_fixed(model, from, to, layer_names, prefix, FALSE)
 
 nn_bn_stats_functional <- function(fn)
-  stop(fn, "(): a functional model has no batch-norm statistics to fix -- its ",
-       "batch_norm is a per-sample RMS normalization, already independent of ",
-       "the batch. Freeze its gamma and beta with ggml_freeze_weights() instead.",
+  stop(fn, "(): fixing batch-norm statistics is not supported for functional ",
+       "models yet (only sequential). Freeze gamma and beta with ",
+       "ggml_freeze_weights() instead.",
        call. = FALSE)
 
 #' @export
@@ -717,6 +725,8 @@ ggml_compile.ggml_sequential_model <- function(model, optimizer = "adam",
     ggml_vulkan_device_description(0L)
   } else "cpu"
   model$compiled <- TRUE
+  # Models created before init_seed existed get one here (see nn_new_init_seed).
+  model <- nn_ensure_init_seed(model)
 
   invisible(model)
 }
@@ -757,7 +767,7 @@ nn_index_vocab <- function(model) {
 # gradient. Training with a cross-entropy loss therefore builds the graph with
 # logits_output = TRUE; inference leaves it FALSE and keeps the probabilities.
 nn_build_graph <- function(model, batch_size, training = TRUE,
-                           logits_output = FALSE) {
+                           logits_output = FALSE, bn_stats = FALSE) {
   if (length(model$layers) > 1L)
     for (l in model$layers[-1L]) if (identical(l$type, "embedding"))
       stop("an embedding layer must be the first layer of a sequential model ",
@@ -924,7 +934,11 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
   buffer <- ggml_backend_alloc_ctx_tensors(ctx_weights, backend)
 
   # Initialize weights: prefer weights_data (R vectors from load), then trained
-  # tensor weights, then random init
+  # tensor weights, then random init. Random init comes from the model's
+  # init_seed, so every build of an untrained model gets the same weights and
+  # the caller's RNG is restored afterwards (see nn_new_init_seed).
+  rng_state <- nn_init_seed_push(model[["init_seed"]])
+  on.exit(nn_init_seed_pop(rng_state), add = TRUE)
   for (i in seq_along(layers_built)) {
     layer <- layers_built[[i]]
     old_layer <- model$layers[[i]]
@@ -1145,10 +1159,14 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
     }
   }
 
+  # bn_stats = TRUE (ggml_trainer): collect each batch_norm's batch mean and
+  # variance tensors for the per-step running update (nn_bn_update_running).
+  bn_sink <- if (isTRUE(bn_stats) && isTRUE(training)) new.env(parent = emptyenv()) else NULL
+
   current <- inputs
   for (i in seq_along(layers_built)) {
     current <- nn_build_layer(ctx_compute, current, layers_built[[i]],
-                              training = training)
+                              training = training, bn_sink = bn_sink)
   }
   outputs <- current
 
@@ -1164,7 +1182,8 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
     inputs = inputs,
     outputs = outputs,
     buffer = buffer,
-    layers_built = layers_built
+    layers_built = layers_built,
+    bn_stats = if (is.null(bn_sink)) NULL else bn_sink$items
   )
 }
 
@@ -1645,7 +1664,7 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
   )
 
   # Store built layers (with trained weights)
-  model$layers <- graph_info$layers_built
+  model <- nn_store_trained_weights(model, graph_info)
   model$compilation$ctx_weights <- graph_info$ctx_weights
   model$compilation$buffer <- graph_info$buffer
 
@@ -1978,6 +1997,30 @@ NN_SAVED_OPTIONAL <- c("running_mean", "running_var", "b_o")
 # into, before any is written. A file from another architecture, or a damaged
 # one, then stops with the layer and tensor named instead of being copied in
 # short (ggml reads past the vector) or long (silently cut).
+#' Attach the weights a graph build produced to the model
+#'
+#' The ONE place a model takes over live weight tensors after training
+#' (ggml_fit, ggml_fit_generator, ggml_trainer). It also drops the R-vector
+#' weights ggml_load_model() attached (functional: node_weights_data;
+#' sequential: each layer's weights_data): those win over tensors at every
+#' graph build, so left in place they shadowed the trained tensors and
+#' ggml_predict() after load -> fit silently used the weights as loaded. The
+#' build has already copied them into the tensors, so nothing is lost.
+#' @return The model, with the tensors attached and no R-vector weights.
+#' @noRd
+nn_store_trained_weights <- function(model, graph_info) {
+  if (!is.null(graph_info[["layers_built"]])) {
+    model$layers <- lapply(graph_info[["layers_built"]], function(l) {
+      l$weights_data <- NULL
+      l
+    })
+  } else {
+    model[["node_weights"]]      <- graph_info[["node_weights"]]
+    model[["node_weights_data"]] <- NULL
+  }
+  model
+}
+
 nn_check_saved_weights <- function(tensors, data, type, where) {
   if (length(data) == 0L) return(invisible(NULL))
   required <- NN_SAVED_WEIGHTS[[type]]
@@ -2302,10 +2345,13 @@ print.ggml_history <- function(x, ...) {
   n <- length(x$epochs)
   cat("Training History (", n, " epoch", if (n != 1) "s", ")\n", sep = "")
   cat(sprintf("  Final train loss:     %.4f\n", x$train_loss[n]))
-  cat(sprintf("  Final train accuracy: %.4f\n", x$train_accuracy[n]))
+  # A multi-output history has no aggregate accuracy, only per-head columns.
+  if (!is.null(x$train_accuracy))
+    cat(sprintf("  Final train accuracy: %.4f\n", x$train_accuracy[n]))
   if (!is.na(x$val_loss[n])) {
     cat(sprintf("  Final val loss:       %.4f\n", x$val_loss[n]))
-    cat(sprintf("  Final val accuracy:   %.4f\n", x$val_accuracy[n]))
+    if (!is.null(x$val_accuracy))
+      cat(sprintf("  Final val accuracy:   %.4f\n", x$val_accuracy[n]))
   }
   invisible(x)
 }
@@ -2321,7 +2367,9 @@ print.ggml_history <- function(x, ...) {
 #' @export
 plot.ggml_history <- function(x, ...) {
   has_val <- !is.na(x$val_loss[1])
-  old_par <- par(mfrow = c(1, 2))
+  # A multi-output history has no aggregate accuracy: plot the loss only.
+  has_acc <- !is.null(x$train_accuracy)
+  old_par <- par(mfrow = c(1, if (has_acc) 2 else 1))
   on.exit(par(old_par))
 
   # Loss plot
@@ -2333,6 +2381,8 @@ plot.ggml_history <- function(x, ...) {
     legend("topright", legend = c("Train", "Val"),
            col = c("blue", "red"), lty = 1, cex = 0.8)
   }
+
+  if (!has_acc) return(invisible(x))
 
   # Accuracy plot
   ylim_acc <- range(c(x$train_accuracy, if (has_val) x$val_accuracy), na.rm = TRUE)
@@ -2438,6 +2488,7 @@ ggml_save_model.ggml_sequential_model <- function(model, path) {
   saveRDS(list(
     model_class  = "ggml_sequential_model",
     input_shape  = model$input_shape,
+    init_seed    = model[["init_seed"]],
     layers       = layers_clean,
     compilation  = list(
       optimizer = model$compilation$optimizer,
@@ -2479,6 +2530,9 @@ ggml_save_model.ggml_functional_model <- function(model, path) {
 
   saveRDS(list(
     model_class  = "ggml_functional_model",
+    init_seed    = model[["init_seed"]],
+    # batch_norm nodes still behaving as RMSNorm (see ggml_load_model).
+    legacy_rms_bn = model[["legacy_rms_bn"]],
     inputs       = model$inputs,     # pure R ggml_tensor_node lists
     outputs      = model$outputs,
     compilation  = list(
@@ -2552,6 +2606,9 @@ ggml_load_model <- function(path, backend = "auto") {
     # Reconstruct sequential model
     model <- ggml_model_sequential()
     model$input_shape <- data$input_shape
+    # Files saved before init_seed existed keep the seed just drawn, which is
+    # then stored in the returned model, so its later builds agree.
+    if (!is.null(data$init_seed)) model$init_seed <- data$init_seed
 
     for (ldata in data$layers) {
       layer <- list(
@@ -2580,6 +2637,8 @@ ggml_load_model <- function(path, backend = "auto") {
 
   } else if (data$model_class == "ggml_functional_model") {
     model <- ggml_model(inputs = data$inputs, outputs = data$outputs)
+    # Files saved before init_seed existed keep the seed just drawn.
+    if (!is.null(data$init_seed)) model$init_seed <- data$init_seed
     # NULL for files saved before frozen marks were kept: nothing frozen.
     model$frozen_nodes <- data$frozen_nodes
     model <- ggml_compile(model,
@@ -2601,6 +2660,25 @@ ggml_load_model <- function(path, backend = "auto") {
     # picks them up via the swd (saved_weights_data) path.
     if (!is.null(data$node_weights_data)) {
       model$node_weights_data <- data$node_weights_data
+    }
+
+    # Functional batch_norm used to be RMSNorm. A file with trained weights for
+    # a batch_norm node but no running statistics was saved then: keep the RMS
+    # behaviour it was trained with rather than silently changing predictions.
+    legacy <- data$legacy_rms_bn
+    for (n in nn_topo_sort(model$outputs)) {
+      if (!identical(n$node_type, "batch_norm")) next
+      wd <- data$node_weights_data[[n$id]]
+      if (!is.null(wd$gamma) && is.null(wd$running_mean)) legacy <- c(legacy, n$id)
+    }
+    legacy <- unique(legacy)
+    if (length(legacy)) {
+      model$legacy_rms_bn <- legacy
+      warning(sprintf(paste0(
+        "'%s' was saved when functional batch_norm was RMS normalization; its ",
+        "%d batch_norm node(s) keep that behaviour. Rebuild and retrain the ",
+        "model to get real batch normalization."), path, length(legacy)),
+        call. = FALSE)
     }
     return(invisible(model))
   } else {

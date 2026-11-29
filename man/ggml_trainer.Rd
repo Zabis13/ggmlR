@@ -164,13 +164,16 @@ this and can crash the session on the next step -- take the model from
 
 \section{Batch norm}{
 
-  A step normalizes each batch by its own statistics and does not update the
-  running ones a sequential \code{batch_norm} predicts with; \code{ggml_fit()}
-  recalibrates them after training, a trainer does not. Call
-  \code{$calibrate_bn(x)} with representative inputs (up to 1024 rows are
-  used) before predicting, snapshotting or saving -- or fix the statistics
-  with \code{\link{ggml_freeze_bn_stats}}. Creating a trainer for a model
-  with unfixed batch-norm layers warns once.
+  A step normalizes each batch by its own statistics and then updates the
+  running ones a \code{batch_norm} (sequential or functional) predicts with:
+  \code{running = (1 - momentum) * running + momentum * batch}, with the
+  layer's \code{momentum} (default 0.1, PyTorch convention) and the batch's
+  population variance, starting from mean 0 / variance 1. \code{$eval()} and
+  \code{$predict()} do not update them, nor are layers fixed with
+  \code{\link{ggml_freeze_bn_stats}} (sequential only) updated. After only a
+  few steps the estimates are still close to their start; \code{$calibrate_bn(x)}
+  replaces them by the exact statistics of representative inputs (up to 1024
+  rows are used), as \code{ggml_fit()} does after training.
 }
 
 \examples{

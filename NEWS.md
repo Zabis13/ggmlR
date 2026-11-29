@@ -4,6 +4,8 @@
 * `ag_dtype("f16")` training now runs the backward as one graph on the GPU (gradients in f32), as fast as f32 instead of 2–28× slower.
 * ONNX `MaxPool` / `AveragePool`: `ceil_mode` now follows ONNX (extra padding only at the end, only when needed), asymmetric `pads` are exact, and `AveragePool` honours `count_include_pad`. Fixes U²-Net / RMBG-1.4.
 * `onnx_load()` now fails with the reason when a model output cannot be built, instead of returning garbage at run time.
+* `ggml_layer_batch_norm()` in the functional API is now real batch normalization, as in the sequential API: batch statistics in training, running statistics (computed after `ggml_fit()`) at inference. It used to be per-sample RMS normalization; functional models saved before keep that behaviour when loaded, with a warning.
+* `ggml_trainer()` now updates `batch_norm` running statistics on every `$step()`, with the new `momentum` argument of `ggml_layer_batch_norm()` / `ggml_batch_norm()` (default 0.1, PyTorch convention).
 
 # ggmlR 0.9.0
 

@@ -48,7 +48,9 @@ ggml_opt_fit_multi(
 \item{silent}{Suppress progress output}
 }
 \value{
-Named list with train_loss, train_accuracy, val_loss, val_accuracy,
+Named list with train_loss, val_loss (plus train_accuracy and
+  val_accuracy for a single head only -- several heads have no aggregate
+  accuracy),
   head_loss (a nepoch x nhead matrix of unweighted per-head losses) and
   head_accuracy (same shape; NA for heads whose loss is not cross-entropy)
 }

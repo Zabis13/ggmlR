@@ -4,7 +4,7 @@
 \alias{ggml_batch_norm}
 \title{Create a Batch Normalization Layer Object}
 \usage{
-ggml_batch_norm(eps = 1e-05, name = NULL, trainable = TRUE)
+ggml_batch_norm(eps = 1e-05, name = NULL, trainable = TRUE, momentum = 0.1)
 }
 \arguments{
 \item{eps}{Small constant for numerical stability (default 1e-5).}
@@ -12,10 +12,21 @@ ggml_batch_norm(eps = 1e-05, name = NULL, trainable = TRUE)
 \item{name}{Optional character name.}
 
 \item{trainable}{Logical.}
+
+\item{momentum}{Momentum of the per-step running-statistics update a
+\code{\link{ggml_trainer}} applies, in the PyTorch convention:
+\code{running = (1 - momentum) * running + momentum * batch} (default 0.1;
+Keras's \code{momentum = 0.99} means the opposite). The variance is the
+population variance of the batch (as in Keras and \code{ag_batch_norm};
+PyTorch stores the unbiased one, \code{n / (n - 1)} larger). Running
+estimates start at mean 0 / variance 1. \code{ggml_fit()} does not use it:
+it computes the statistics exactly after training.}
 }
 \value{
 A \code{ggml_layer} object.
 }
 \description{
-Create a Batch Normalization Layer Object
+Batch normalization for \code{\link{ggml_apply}}, the same as
+\code{\link{ggml_layer_batch_norm}}: batch statistics in training, running
+estimates (calibrated after \code{ggml_fit()}) at inference.
 }

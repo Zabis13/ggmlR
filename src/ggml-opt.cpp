@@ -1183,6 +1183,18 @@ void ggml_opt_invalidate_alloc(ggml_opt_context_t opt_ctx) {
     opt_ctx->allocated_graph = nullptr;
 }
 
+// ggmlR extension: the tensor named `name` in the graph last allocated (and so
+// computed) by this context. With static graphs ggml_opt_alloc() computes a copy
+// of the caller's graph (dup_graph), so the caller's own handles to
+// intermediate tensors have no buffer; the copy keeps names and flags, so a
+// tensor marked as output can be found and read here. NULL if absent.
+struct ggml_tensor * ggml_opt_graph_tensor(ggml_opt_context_t opt_ctx, const char * name) {
+    if (opt_ctx->allocated_graph_copy == nullptr) {
+        return nullptr;
+    }
+    return ggml_graph_get_tensor(opt_ctx->allocated_graph_copy, name);
+}
+
 struct ggml_tensor * ggml_opt_inputs(ggml_opt_context_t opt_ctx) {
     return opt_ctx->inputs;
 }

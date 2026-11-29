@@ -103,12 +103,12 @@ test_that("refusals: mixture > 0, penalty out of range, logistic_reg on three cl
                    Species ~ ., data = IR3), "only an L2 penalty")
   expect_error(fit(linear_reg(penalty = 2) |> set_engine("ggml"), y ~ ., data = LIN),
                "penalty must be one number in \\[0, 1\\]")
-  # parsnip itself warns about a non-binary outcome before the engine runs;
-  # the engine then refuses
-  expect_warning(
+  # Older parsnip only warns about a non-binary outcome and the engine then
+  # refuses; newer parsnip aborts in check_outcome_levels() before the engine
+  # runs. Either way the three-class fit must be refused.
+  suppressWarnings(
     expect_error(fit(logistic_reg() |> set_engine("ggml"), Species ~ ., data = IR3),
-                 "needs a two-class outcome \\(got 3 classes\\); use multinom_reg"),
-    "binary outcomes")
+                 "two-class|binary|3 classes|levels"))
 })
 
 test_that("penalty and mixture are tunable through dials", {

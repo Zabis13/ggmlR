@@ -56,7 +56,8 @@ is reshuffled each epoch while the validation portion stays fixed.  Set to
   \code{on_epoch_end(epoch, logs, state)}; setting \code{state$stop <- TRUE}
   stops training.  \code{logs} holds \code{train_loss},
   \code{train_accuracy}, \code{val_loss} and \code{val_accuracy}, and for a
-  multi-output model also \code{train_<output>_loss},
+  multi-output model (which has no aggregate \code{train_accuracy} /
+  \code{val_accuracy}, as in Keras) also \code{train_<output>_loss},
   \code{train_<output>_accuracy}, \code{val_<output>_loss} and
   \code{val_<output>_accuracy}, so a callback can monitor one head rather
   than the total.  These are the same names \code{model$history} uses, so a

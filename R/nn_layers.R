@@ -627,14 +627,35 @@ ggml_layer_conv_1d <- function(model, filters, kernel_size, activation = NULL,
 
 #' Add Batch Normalization Layer
 #'
-#' Applies normalization: RMS-normalizes the input, then scales by gamma
-#' and shifts by beta (both learnable). Uses \code{ggml_rms_norm} which
-#' supports backward pass for training.
+#' Batch normalization: normalizes each channel to zero mean and unit variance,
+#' then scales by gamma and shifts by beta (both learnable). The channel is the
+#' feature for a flat input, the last axis of a \code{c(seq, features)} input
+#' and \code{C} of a \code{c(H, W, C)} input; statistics pool over the batch
+#' and, for the latter two, over every position as well.
 #'
-#' @param model A ggml_sequential_model object
+#' During training the statistics of the current batch are used. At inference
+#' (\code{ggml_predict()}, \code{ggml_evaluate()}) the layer uses running
+#' estimates, computed once after \code{ggml_fit()} from the activations of up
+#' to 1024 training samples, so a prediction does not depend on which other
+#' samples share its batch. Works in both the sequential and the functional API.
+#'
+#' A functional model saved before batch_norm was real batch normalization (it
+#' used to be RMS normalization) keeps that behaviour when loaded, with a
+#' warning; rebuild and retrain it to switch.
+#'
+#' @param model A ggml_sequential_model object, or a \code{ggml_tensor_node}
+#'   in the functional API.
 #' @param eps Small constant for numerical stability (default 1e-5)
 #' @param name Optional character name for the layer.
 #' @param trainable Logical; whether the layer weights are updated during training.
+#' @param momentum Momentum of the per-step running-statistics update a
+#'   \code{\link{ggml_trainer}} applies, in the PyTorch convention:
+#'   \code{running = (1 - momentum) * running + momentum * batch} (default 0.1;
+#'   Keras's \code{momentum = 0.99} means the opposite). The variance is the
+#'   population variance of the batch (as in Keras and \code{ag_batch_norm};
+#'   PyTorch stores the unbiased one, \code{n / (n - 1)} larger). Running
+#'   estimates start at mean 0 / variance 1. \code{ggml_fit()} does not use it:
+#'   it computes the statistics exactly after training.
 #' @return The model object with the batch_norm layer appended (invisibly).
 #' @export
 #' @examples
@@ -644,7 +665,9 @@ ggml_layer_conv_1d <- function(model, filters, kernel_size, activation = NULL,
 #'   ggml_layer_batch_norm() |>
 #'   ggml_layer_dense(10, activation = "softmax")
 #' }
-ggml_layer_batch_norm <- function(model, eps = 1e-5, name = NULL, trainable = TRUE) {
+ggml_layer_batch_norm <- function(model, eps = 1e-5, name = NULL, trainable = TRUE,
+                                  momentum = 0.1) {
+  momentum <- nn_check_bn_momentum(momentum)
   # Functional API
   if (inherits(model, "ggml_tensor_node")) {
     node <- model
@@ -653,7 +676,7 @@ ggml_layer_batch_norm <- function(model, eps = 1e-5, name = NULL, trainable = TR
       id        = nn_next_node_id(),
       node_type = "batch_norm",
       trainable = trainable,
-      config    = list(eps = eps, name = name),
+      config    = list(eps = eps, name = name, momentum = momentum),
       parents   = list(node)
     ), class = "ggml_tensor_node"))
   }
@@ -664,7 +687,7 @@ ggml_layer_batch_norm <- function(model, eps = 1e-5, name = NULL, trainable = TR
     type = "batch_norm",
     name = name,
     trainable = trainable,
-    config = list(eps = eps),
+    config = list(eps = eps, momentum = momentum),
     input_shape = NULL,
     output_shape = NULL,
     weights = list(gamma = NULL, beta = NULL)
@@ -1604,7 +1627,8 @@ nn_build_dense <- function(ctx, input_tensor, layer) {
 #' @param training Logical; use batch statistics (TRUE) or running estimates (FALSE).
 #' @return A \code{ggml_tensor} with the same shape as \code{input_tensor}.
 #' @noRd
-nn_bn_normalize_conv <- function(ctx, input_tensor, layer, training, eps) {
+nn_bn_normalize_conv <- function(ctx, input_tensor, layer, training, eps,
+                                 bn_sink = NULL) {
   input_shape <- layer$input_shape
   shape <- ggml_tensor_shape(input_tensor)
 
@@ -1653,6 +1677,7 @@ nn_bn_normalize_conv <- function(ctx, input_tensor, layer, training, eps) {
   centred <- ggml_cont(ctx, ggml_sub(ctx, work,
                                      ggml_cont(ctx, ggml_repeat(ctx, mu, work))))
   var <- ggml_mean(ctx, ggml_sqr(ctx, centred))                # [1, C]
+  nn_bn_register_stats(bn_sink, layer, mu, var)
   denom <- ggml_sqrt(ctx, ggml_scale_bias(ctx, var, 1.0, eps))
   xhat <- ggml_div(ctx, centred,
                    ggml_cont(ctx, ggml_repeat(ctx, denom, centred)))
@@ -1692,7 +1717,8 @@ nn_bn_normalize_conv <- function(ctx, input_tensor, layer, training, eps) {
 #' @param training Logical; use batch statistics (TRUE) or running estimates (FALSE).
 #' @return A \code{ggml_tensor} with batch-normalized, scaled and shifted values.
 #' @noRd
-nn_build_batch_norm <- function(ctx, input_tensor, layer, training = TRUE) {
+nn_build_batch_norm <- function(ctx, input_tensor, layer, training = TRUE,
+                                bn_sink = NULL) {
   # Fixed statistics (ggml_freeze_bn_stats): normalize with the stored running
   # estimates in training too, exactly as at inference.
   if (isTRUE(layer$config$fixed_stats)) training <- FALSE
@@ -1721,7 +1747,8 @@ nn_build_batch_norm <- function(ctx, input_tensor, layer, training = TRUE) {
   }
 
   if (length(input_shape) > 1) {
-    normed <- nn_bn_normalize_conv(ctx, input_tensor, layer, training, eps)
+    normed <- nn_bn_normalize_conv(ctx, input_tensor, layer, training, eps,
+                                   bn_sink = bn_sink)
     out <- ggml_mul(ctx, normed, gamma_r)
     return(ggml_add(ctx, out, beta_r))
   }
@@ -1732,6 +1759,7 @@ nn_build_batch_norm <- function(ctx, input_tensor, layer, training = TRUE) {
     mu <- ggml_mean(ctx, xt)                                  # [1, features]
     centred <- ggml_cont(ctx, ggml_sub(ctx, xt, ggml_cont(ctx, ggml_repeat(ctx, mu, xt))))
     var <- ggml_mean(ctx, ggml_sqr(ctx, centred))             # [1, features]
+    nn_bn_register_stats(bn_sink, layer, mu, var)
     denom <- ggml_sqrt(ctx, ggml_scale_bias(ctx, var, 1.0, eps))
     xhat <- ggml_div(ctx, centred, ggml_cont(ctx, ggml_repeat(ctx, denom, centred)))
     normed <- ggml_cont(ctx, ggml_transpose(ctx, xhat))       # back to [features, batch]
@@ -1747,6 +1775,77 @@ nn_build_batch_norm <- function(ctx, input_tensor, layer, training = TRUE) {
 
   out <- ggml_mul(ctx, normed, gamma_r)
   ggml_add(ctx, out, beta_r)
+}
+
+# ---------------------------------------------------------------------------
+# Running statistics updated per training step (ggml_trainer).
+#
+# ggml_fit() calibrates the running estimates once after training (exact; its
+# epoch is a single C call, so per-batch statistics are out of reach there). A
+# trainer drives each step from R, so it can update them as it goes: when the
+# training graph is built with a bn_sink, every batch_norm registers its batch
+# mean/variance tensors here and marks them as graph outputs (so the allocator
+# keeps them); after each $step() nn_bn_update_running() reads them and applies
+#   running = (1 - momentum) * running + momentum * batch
+# on the host -- the PyTorch convention, with momentum = 0.1 by default (Keras's
+# momentum = 0.99 means the opposite). The variance is the population variance
+# the batch was normalized with -- as in ag_batch_norm, the post-fit
+# calibration and Keras; PyTorch stores the unbiased one, n/(n-1) larger.
+# Running estimates start at 0 / 1. The write is done on the host rather than
+# by ggml_cpy inside the graph: the scheduler has been seen to drop such writes
+# into non-parameter tensors (mixed backends, view sources).
+# Layers with fixed statistics (ggml_freeze_bn_stats) build with
+# training = FALSE, register nothing and are never updated.
+# ---------------------------------------------------------------------------
+
+#' @noRd
+nn_check_bn_momentum <- function(momentum) {
+  if (!is.numeric(momentum) || length(momentum) != 1L || is.na(momentum) ||
+      momentum <= 0 || momentum > 1)
+    stop("'momentum' must be one number in (0, 1] (PyTorch convention: ",
+         "running = (1 - momentum) * running + momentum * batch).", call. = FALSE)
+  as.numeric(momentum)
+}
+
+#' @noRd
+nn_bn_register_stats <- function(bn_sink, layer, mu, var) {
+  if (is.null(bn_sink) || is.null(layer$weights$running_mean)) return(invisible(NULL))
+  # ggml-opt computes a COPY of the training graph (static graphs), so these
+  # handles never get a buffer; the copy keeps names, and the update looks the
+  # tensors up there by these unique names (ggml_opt_graph_tensor).
+  k <- length(bn_sink$items) + 1L
+  mu_name  <- sprintf("ggmlr_bnstat_%d_mu", k)
+  var_name <- sprintf("ggmlr_bnstat_%d_var", k)
+  ggml_set_name(mu, mu_name)
+  ggml_set_name(var, var_name)
+  ggml_set_output(mu)
+  ggml_set_output(var)
+  bn_sink$items <- c(bn_sink$items, list(list(
+    mu_name = mu_name, var_name = var_name,
+    running_mean = layer$weights$running_mean,
+    running_var  = layer$weights$running_var,
+    momentum     = layer$config$momentum %||% 0.1)))
+  invisible(NULL)
+}
+
+#' Apply one momentum update to every registered batch_norm
+#' @noRd
+nn_bn_update_running <- function(bn_stats, opt_ctx) {
+  for (s in bn_stats) {
+    mu  <- .Call("R_ggml_opt_graph_tensor", opt_ctx, s$mu_name)
+    var <- .Call("R_ggml_opt_graph_tensor", opt_ctx, s$var_name)
+    if (is.null(mu) || is.null(var))
+      stop("batch_norm statistics '", s$mu_name, "' not found in the computed ",
+           "training graph", call. = FALSE)
+    m <- s$momentum
+    ggml_backend_tensor_set_data(s$running_mean,
+      (1 - m) * ggml_backend_tensor_get_data(s$running_mean) +
+        m * ggml_backend_tensor_get_data(mu))
+    ggml_backend_tensor_set_data(s$running_var,
+      (1 - m) * ggml_backend_tensor_get_data(s$running_var) +
+        m * ggml_backend_tensor_get_data(var))
+  }
+  invisible(NULL)
 }
 
 #' Is this a normalization layer carrying learnable gamma/beta?
@@ -1827,6 +1926,10 @@ nn_build_rms_norm <- function(ctx, input_tensor, layer) {
 #' @noRd
 nn_build_dropout <- function(ctx, input_tensor, layer, training = TRUE) {
   if (!training) return(input_tensor)
+  # A conv/pool output can be a permuted (non-contiguous) view; ggml_scale and
+  # the mask multiply need a contiguous input, otherwise ggml_fit aborts when
+  # dropout sits between convolutions.
+  if (!ggml_is_contiguous(input_tensor)) input_tensor <- ggml_cont(ctx, input_tensor)
   stochastic <- isTRUE(layer$config$stochastic)
   if (stochastic && !is.null(layer$weights$mask)) {
     # Inverted dropout: input * mask * (1 / (1 - rate))
@@ -1859,7 +1962,7 @@ nn_build_embedding <- function(ctx_weights, ctx_compute, input_tensor, layer) {
 #' Build a layer's forward pass
 #' @return A \code{ggml_tensor} produced by the appropriate per-type build helper.
 #' @noRd
-nn_build_layer <- function(ctx, input_tensor, layer, training = TRUE,
+nn_build_layer <- function(ctx, input_tensor, layer, training = TRUE, bn_sink = NULL,
                             ctx_weights = NULL) {
   switch(layer$type,
     "conv_1d" = nn_build_conv_1d(ctx, input_tensor, layer),
@@ -1871,7 +1974,7 @@ nn_build_layer <- function(ctx, input_tensor, layer, training = TRUE,
     "permute" = nn_build_permute(ctx, input_tensor, layer),
     "reshape" = nn_build_reshape(ctx, input_tensor, layer),
     "dense" = nn_build_dense(ctx, input_tensor, layer),
-    "batch_norm" = nn_build_batch_norm(ctx, input_tensor, layer, training),
+    "batch_norm" = nn_build_batch_norm(ctx, input_tensor, layer, training, bn_sink),
     "rms_norm" = nn_build_rms_norm(ctx, input_tensor, layer),
     "layer_norm" = nn_build_layer_norm(ctx, input_tensor, layer),
     "dropout" = nn_build_dropout(ctx, input_tensor, layer, training),
@@ -1911,6 +2014,55 @@ nn_init_glorot_uniform <- function(tensor, fan_in, fan_out) {
 nn_init_zeros <- function(tensor) {
   n <- ggml_nelements(tensor)
   ggml_backend_tensor_set_data(tensor, rep(0.0, n))
+}
+
+# ---------------------------------------------------------------------------
+# Weight-initialization seed.
+#
+# A model carries one init_seed, drawn from the global RNG when the model is
+# created (so set.seed() BEFORE building the model makes it reproducible).
+# Every graph build that has to initialize weights -- predict/evaluate before
+# the first fit, and the start of the first fit -- does so from this seed, so
+# they all see the same initial weights, and the global RNG is left exactly as
+# it was (state and RNGkind, both encoded in .Random.seed).
+#
+# Before this, an untrained model drew fresh glorot/he weights from the global
+# RNG on every build: two ggml_predict() calls disagreed, and each one moved
+# the caller's RNG. withr is only in Suggests, hence the base-R push/pop.
+# A plain copy of a model shares its init_seed (R value semantics), so copies
+# start from the same weights.
+# ---------------------------------------------------------------------------
+
+#' @noRd
+nn_new_init_seed <- function() sample.int(.Machine$integer.max, 1L)
+
+#' Ensure a model has an init_seed (models built or saved before it existed)
+#' @noRd
+nn_ensure_init_seed <- function(model) {
+  if (is.null(model[["init_seed"]])) model[["init_seed"]] <- nn_new_init_seed()
+  model
+}
+
+#' Seed the RNG for weight init; returns the state to hand to nn_init_seed_pop()
+#' @noRd
+nn_init_seed_push <- function(seed) {
+  if (is.null(seed)) return(NULL)
+  had  <- exists(".Random.seed", envir = globalenv(), inherits = FALSE)
+  prev <- if (had) get(".Random.seed", envir = globalenv(), inherits = FALSE) else NULL
+  set.seed(seed)
+  list(had = had, prev = prev)
+}
+
+#' Restore the RNG state saved by nn_init_seed_push()
+#' @noRd
+nn_init_seed_pop <- function(state) {
+  if (is.null(state)) return(invisible(NULL))
+  if (state$had) {
+    assign(".Random.seed", state$prev, envir = globalenv())
+  } else if (exists(".Random.seed", envir = globalenv(), inherits = FALSE)) {
+    rm(".Random.seed", envir = globalenv())
+  }
+  invisible(NULL)
 }
 
 #' Initialize recurrent weight tensor with small deterministic values

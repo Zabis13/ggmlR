@@ -1311,3 +1311,23 @@ test_that("metrics that were not requested are absent", {
 
   cleanup_model(m)
 })
+
+test_that("dropout between conv_2d layers trains (deterministic and stochastic)", {
+  set.seed(1)
+  n <- 32L
+  x <- array(rnorm(n * 8 * 8 * 1), dim = c(n, 8, 8, 1))
+  y <- matrix(0, n, 2); y[cbind(seq_len(n), sample(1:2, n, TRUE))] <- 1
+  for (stoch in c(FALSE, TRUE)) {
+    m <- ggml_model_sequential() |>
+      ggml_layer_conv_2d(4L, c(3L, 3L), activation = "relu",
+                         input_shape = c(8L, 8L, 1L)) |>
+      ggml_layer_dropout(0.3, stochastic = stoch) |>
+      ggml_layer_conv_2d(4L, c(3L, 3L), activation = "relu") |>
+      ggml_layer_flatten() |>
+      ggml_layer_dense(2L, activation = "softmax")
+    m <- ggml_compile(m, optimizer = "adam", loss = "categorical_crossentropy")
+    m <- ggml_fit(m, x, y, epochs = 2L, batch_size = 16L, verbose = 0L)
+    expect_true(all(is.finite(unlist(m$history$train_loss))))
+    cleanup_model(m)
+  }
+})

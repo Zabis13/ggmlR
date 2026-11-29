@@ -211,6 +211,10 @@ extern "C" {
     // needed after the scheduler was used for another graph (e.g. a predict on the same model)
     GGML_API void ggml_opt_invalidate_alloc(ggml_opt_context_t opt_ctx);
 
+    // ggmlR extension: tensor `name` in the graph last allocated by opt_ctx (with
+    // static graphs that is a copy of the caller's graph); NULL if absent.
+    GGML_API struct ggml_tensor * ggml_opt_graph_tensor(ggml_opt_context_t opt_ctx, const char * name);
+
     // get underlying tensors that store data
     // if not using static graphs these pointers become invalid with the next call to ggml_opt_alloc
     GGML_API struct ggml_tensor * ggml_opt_inputs(  ggml_opt_context_t opt_ctx); // forward graph input tensor

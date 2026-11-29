@@ -184,19 +184,33 @@ ggml_conv_1d_layer <- function(filters, kernel_size, activation = NULL,
 
 #' Create a Batch Normalization Layer Object
 #'
+#' Batch normalization for \code{\link{ggml_apply}}, the same as
+#' \code{\link{ggml_layer_batch_norm}}: batch statistics in training, running
+#' estimates (calibrated after \code{ggml_fit()}) at inference.
+#'
 #' @param eps Small constant for numerical stability (default 1e-5).
 #' @param name Optional character name.
 #' @param trainable Logical.
+#' @param momentum Momentum of the per-step running-statistics update a
+#'   \code{\link{ggml_trainer}} applies, in the PyTorch convention:
+#'   \code{running = (1 - momentum) * running + momentum * batch} (default 0.1;
+#'   Keras's \code{momentum = 0.99} means the opposite). The variance is the
+#'   population variance of the batch (as in Keras and \code{ag_batch_norm};
+#'   PyTorch stores the unbiased one, \code{n / (n - 1)} larger). Running
+#'   estimates start at mean 0 / variance 1. \code{ggml_fit()} does not use it:
+#'   it computes the statistics exactly after training.
 #' @return A \code{ggml_layer} object.
 #' @export
-ggml_batch_norm <- function(eps = 1e-5, name = NULL, trainable = TRUE) {
+ggml_batch_norm <- function(eps = 1e-5, name = NULL, trainable = TRUE,
+                            momentum = 0.1) {
+  momentum <- nn_check_bn_momentum(momentum)
   if (is.null(name)) name <- nn_auto_name("batch_norm")
   structure(
     list(
       layer_id  = nn_next_layer_id(),
       node_type = "batch_norm",
       name      = name,
-      config    = list(eps = eps),
+      config    = list(eps = eps, momentum = momentum),
       trainable = trainable
     ),
     class = "ggml_layer"
@@ -511,6 +525,14 @@ ggml_input <- function(shape, name = NULL, dtype = "float32") {
 #' @param inputs A \code{ggml_tensor_node} or a list of them (model inputs).
 #' @param outputs A \code{ggml_tensor_node} or a list of them (model outputs).
 #' @return A \code{ggml_functional_model} object.
+#' @details The model draws one \code{init_seed} from the global RNG when it is
+#'   created, and every set of initial weights (each \code{ggml_predict()} or
+#'   \code{ggml_evaluate()} before training, and the start of the first
+#'   \code{ggml_fit()}) is generated from it, leaving the global RNG as it was.
+#'   An untrained model therefore predicts the same on every call. Call
+#'   \code{set.seed()} before creating the model to make its initial weights
+#'   reproducible. The seed is saved by \code{ggml_save_model()}; a plain copy
+#'   of a model shares it, so copies start from the same weights.
 #' @export
 #' @examples
 #' \donttest{
@@ -541,6 +563,8 @@ ggml_model <- function(inputs, outputs) {
       inputs      = inputs,
       outputs     = outputs,
       compiled    = FALSE,
+      # Seed for the initial weights (see nn_new_init_seed in nn_layers.R).
+      init_seed   = nn_new_init_seed(),
       compilation = list(
         sched      = NULL,
         backend    = NULL,
@@ -1116,7 +1140,7 @@ nn_functional_weight_elements <- function(node, parent_shapes) {
       nn_dense_fan_in(node, psh) * units + units    # kernel + bias
     },
     "embedding" = as.numeric(node$config$dim) * as.numeric(node$config$vocab_size),
-    "batch_norm" = 2 * fan_in,                     # gamma + beta
+    "batch_norm" = 4 * fan_in,                     # gamma, beta, running mean/var
     "rms_norm"   = 2 * fan_in,                     # gamma + beta
     "layer_norm" = 2 * fan_in,                     # gamma + beta
     "positional_embedding" = fan_in,               # d_model per position = prod(psh)
@@ -1342,7 +1366,8 @@ nn_functional_output_shape <- function(node, parent_shapes) {
 nn_build_functional_node <- function(node, built_tensors, built_shapes,
                                       ctx_weights, ctx_compute, batch_size,
                                       training = FALSE,
-                                      reuse_weights = NULL) {
+                                      reuse_weights = NULL,
+                                      bn_sink = NULL) {
   switch(node$node_type,
 
     "input" = {
@@ -1408,11 +1433,51 @@ nn_build_functional_node <- function(node, built_tensors, built_shapes,
       list(tensor = out, weights = list(weight = W, bias = b))
     },
 
-    # Both share one implementation because the functional batch_norm has always
-    # been RMS-normalization (ggml_rms_norm below), not the mean/variance
-    # normalization its sequential namesake does. rms_norm is the honest name;
-    # batch_norm stays as an alias so existing graphs keep building.
-    "batch_norm" = ,
+    # Real batch normalization, the same as the sequential layer: per channel
+    # over the batch (and every spatial position for conv-shaped inputs) with
+    # batch statistics in training, and the stored running estimates at
+    # inference. The running estimates are filled after fit by a calibration
+    # pass (nn_bn_calibrate_functional), as in the sequential model.
+    #
+    # Until 2026-11 this node was an alias of rms_norm. A model saved then (no
+    # running statistics in its file) is marked legacy_rms by ggml_load_model
+    # and keeps the RMS behaviour it was trained with.
+    "batch_norm" = {
+      if (isTRUE(node$config$legacy_rms)) {
+        node$node_type <- "rms_norm"
+        return(nn_build_functional_node(node, built_tensors, built_shapes,
+                                        ctx_weights, ctx_compute, batch_size,
+                                        training = training,
+                                        reuse_weights = reuse_weights))
+      }
+      parent_id <- node$parents[[1]]$id
+      input_t   <- built_tensors[[parent_id]]
+      psh       <- built_shapes[[parent_id]]
+      n_features <- if (length(psh) == 1L) psh
+                    else if (length(psh) == 2L) psh[2]
+                    else psh[3]
+
+      if (!is.null(reuse_weights)) {
+        bn_w <- reuse_weights[c("gamma", "beta", "running_mean", "running_var")]
+      } else {
+        nm <- if (!is.null(node$config$name)) node$config$name else node$id
+        bn_w <- list()
+        for (k in c("gamma", "beta", "running_mean", "running_var")) {
+          bn_w[[k]] <- ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_features)
+          ggml_set_name(bn_w[[k]], paste0(nm, "_", k))
+        }
+      }
+
+      layer <- list(config = list(eps = node$config$eps,
+                                  momentum = node$config$momentum),
+                    input_shape = psh,
+                    weights = bn_w)
+      out <- nn_build_batch_norm(ctx_compute, input_t, layer, training = training,
+                                 bn_sink = bn_sink)
+      list(tensor = out, weights = bn_w)
+    },
+
+    # layer_norm and rms_norm share one implementation.
     "layer_norm" = ,
     "rms_norm" = {
       parent_id <- node$parents[[1]]$id
@@ -2063,7 +2128,10 @@ nn_build_functional_node <- function(node, built_tensors, built_shapes,
 # a softmax activation would have it applied twice during cross-entropy
 # training. Set for fit(), left FALSE for inference.
 nn_build_functional_graph <- function(model, batch_size, training = FALSE,
-                                      logits_output = FALSE) {
+                                      logits_output = FALSE, bn_stats = FALSE) {
+  # bn_stats = TRUE (ggml_trainer): collect batch_norm batch statistics for the
+  # per-step running update (see nn_bn_register_stats in nn_layers.R).
+  bn_sink <- if (isTRUE(bn_stats) && isTRUE(training)) new.env(parent = emptyenv()) else NULL
   backend      <- model$compilation$backend
   saved_weights <- model[["node_weights"]]  # [[ ]]: $ would partially match node_weights_data; NULL before first fit, list after
   # R-vector weights from ggml_load_model (node_id -> named list of numeric)
@@ -2152,10 +2220,15 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
       NULL
     }
 
+    # batch_norm nodes of a model saved while batch_norm was still RMSNorm
+    # (marked by ggml_load_model) keep the behaviour they were trained with.
+    if (node$id %in% model[["legacy_rms_bn"]]) node$config$legacy_rms <- TRUE
+
     result <- nn_build_functional_node(
       node, built_tensors, shapes, ctx_weights, ctx_compute, batch_size,
       training = training,
-      reuse_weights = reuse_w
+      reuse_weights = reuse_w,
+      bn_sink = bn_sink
     )
     built_tensors[[node$id]] <- result$tensor
     node_weights[[node$id]]  <- result$weights
@@ -2171,6 +2244,11 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
   buffer <- ggml_backend_alloc_ctx_tensors(ctx_weights, backend)
 
   # ---- Initialize weights ----
+  # Fresh weights come from the model's init_seed, so every build of an
+  # untrained model (each predict, and the start of fit) gets the same ones and
+  # the caller's RNG is restored afterwards (see nn_new_init_seed).
+  rng_state <- nn_init_seed_push(model[["init_seed"]])
+  on.exit(nn_init_seed_pop(rng_state), add = TRUE)
   # Track which layer_ids have already been initialized so that secondary
   # applications of a shared layer skip init and ggml_set_param.
   initialized_layer_ids <- character(0L)
@@ -2243,6 +2321,20 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
         n <- ggml_nelements(w$gamma)
         ggml_backend_tensor_set_data(w$gamma, rep(1.0, n))
         nn_init_zeros(w$beta)
+      }
+      # batch_norm running estimates: never parameters, restored like the rest,
+      # and mean 0 / variance 1 until nn_bn_calibrate_functional() fills them.
+      if (!is.null(w$running_mean)) {
+        if (!is.null(sw$running_mean)) {
+          ggml_backend_tensor_set_data(w$running_mean, ggml_backend_tensor_get_data(sw$running_mean))
+          ggml_backend_tensor_set_data(w$running_var,  ggml_backend_tensor_get_data(sw$running_var))
+        } else if (!is.null(swd$running_mean)) {
+          ggml_backend_tensor_set_data(w$running_mean, swd$running_mean)
+          ggml_backend_tensor_set_data(w$running_var,  swd$running_var)
+        } else {
+          nn_init_zeros(w$running_mean)
+          ggml_backend_tensor_set_data(w$running_var, rep(1.0, ggml_nelements(w$running_var)))
+        }
       }
       if (trainable) {
         ggml_set_param(w$gamma)
@@ -2467,7 +2559,8 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
     node_weights  = node_weights,
     built_tensors = built_tensors,
     shapes        = shapes,
-    dropout_masks = dropout_masks
+    dropout_masks = dropout_masks,
+    bn_stats      = if (is.null(bn_sink)) NULL else bn_sink$items
   )
 }
 
@@ -2559,6 +2652,8 @@ ggml_compile.ggml_functional_model <- function(model,
     ggml_vulkan_device_description(0L)
   } else "cpu"
   model$compiled              <- TRUE
+  # Models created before init_seed existed get one here (see nn_new_init_seed).
+  model <- nn_ensure_init_seed(model)
 
   invisible(model)
 }
@@ -2693,6 +2788,91 @@ nn_fill_labels_idx <- function(y_ggml, ne_label, labels_tensors, offs, widths, s
   }
 }
 
+# Running statistics of functional batch_norm nodes -- the counterpart of the
+# sequential nn_bn_calibrate() (R/nn_model.R; see the comment at its call in
+# ggml_fit_sequential for why this is a pass after training rather than an
+# EMA inside the step).
+#
+# For each batch_norm node, in topological order, the sub-model ending at its
+# parent is predicted on up to 1024 training samples, and the per-channel mean
+# and population variance of those activations are written into the node's
+# live running_mean / running_var. Topological order matters: a later
+# batch_norm's input already passes through the earlier ones in inference mode,
+# i.e. with their freshly calibrated statistics.
+#
+# The sub-model keeps only the inputs its output depends on (a multi-input model
+# whose batch_norm sits on one branch would otherwise fail to build), and x is
+# narrowed to match. A secondary application of a shared batch_norm layer
+# shares the primary's tensors and is not calibrated again.
+#' @return The model, with the running statistics written into its tensors.
+#' @noRd
+nn_bn_calibrate_functional <- function(model, x) {
+  nodes <- nn_topo_sort(model$outputs)
+  bn_nodes <- Filter(function(n) identical(n$node_type, "batch_norm") &&
+                                   !(n$id %in% model[["legacy_rms_bn"]]), nodes)
+  if (length(bn_nodes) == 0L || is.null(model[["node_weights"]])) return(model)
+
+  # Shapes of every node, as the graph builder infers them.
+  shapes <- list()
+  for (n in nodes) {
+    shapes[[n$id]] <- nn_functional_output_shape(
+      n, lapply(n$parents, function(p) shapes[[p$id]]))
+  }
+
+  ancestor_ids <- function(node) {
+    seen <- character(0)
+    walk <- function(n) {
+      if (n$id %in% seen) return(invisible(NULL))
+      seen <<- c(seen, n$id)
+      for (p in n$parents) walk(p)
+    }
+    walk(node)
+    seen
+  }
+
+  x_list  <- if (is.list(x) && !is.data.frame(x)) x else list(x)
+  n_samp  <- if (is.matrix(x_list[[1]])) nrow(x_list[[1]]) else dim(x_list[[1]])[1]
+  n_use   <- min(n_samp, 1024L)
+  x_list  <- lapply(x_list, slice_first_dim, idx = seq_len(n_use))
+  input_ids <- vapply(model$inputs, function(n) n$id, character(1))
+
+  done_layers <- character(0)
+  for (bn in bn_nodes) {
+    if (!is.null(bn$layer_id)) {
+      if (bn$layer_id %in% done_layers) next
+      done_layers <- c(done_layers, bn$layer_id)
+    }
+    w <- model[["node_weights"]][[bn$id]]
+    if (is.null(w$running_mean)) next
+
+    parent <- bn$parents[[1]]
+    keep   <- input_ids %in% ancestor_ids(parent)
+    if (!any(keep)) next
+    head <- model
+    head$inputs  <- model$inputs[keep]
+    head$outputs <- list(parent)
+    head$history <- NULL
+    x_head <- if (sum(keep) == 1L) x_list[keep][[1]] else x_list[keep]
+
+    # batch_norm straight on a flat input: the activations are the data itself
+    # (a sub-model ending at an input node has no op to compute).
+    acts <- if (identical(parent$node_type, "input") && is.matrix(x_head)) {
+      x_head
+    } else {
+      tryCatch(ggml_predict(head, x_head, batch_size = min(n_use, 32L)),
+               error = function(e) NULL)
+    }
+    if (is.null(acts) || !is.matrix(acts)) next
+
+    nf    <- ggml_nelements(w$running_mean)
+    stats <- nn_bn_channel_stats(acts, shapes[[parent$id]], nf)
+    if (is.null(stats)) next
+    ggml_backend_tensor_set_data(w$running_mean, stats$mean)
+    ggml_backend_tensor_set_data(w$running_var,  stats$var)
+  }
+  model
+}
+
 # ============================================================================
 # Fit -- S3 method for ggml_functional_model
 # ============================================================================
@@ -2717,7 +2897,8 @@ nn_fill_labels_idx <- function(y_ggml, ne_label, labels_tensors, offs, widths, s
 #'   \code{on_epoch_end(epoch, logs, state)}; setting \code{state$stop <- TRUE}
 #'   stops training.  \code{logs} holds \code{train_loss},
 #'   \code{train_accuracy}, \code{val_loss} and \code{val_accuracy}, and for a
-#'   multi-output model also \code{train_<output>_loss},
+#'   multi-output model (which has no aggregate \code{train_accuracy} /
+#'   \code{val_accuracy}, as in Keras) also \code{train_<output>_loss},
 #'   \code{train_<output>_accuracy}, \code{val_<output>_loss} and
 #'   \code{val_<output>_accuracy}, so a callback can monitor one head rather
 #'   than the total.  These are the same names \code{model$history} uses, so a
@@ -3139,7 +3320,7 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
       ggml_opt_free(opt_ctx)
     }
 
-    model$node_weights            <- graph_info$node_weights
+    model <- nn_store_trained_weights(model, graph_info)
     model$compilation$ctx_weights <- graph_info$ctx_weights
     model$compilation$buffer      <- graph_info$buffer
     ggml_free(graph_info$ctx_compute)
@@ -3377,11 +3558,15 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
     ggml_opt_result_free(result_val)
     ggml_opt_free(opt_ctx)
 
-    model$node_weights            <- graph_info$node_weights
+    model <- nn_store_trained_weights(model, graph_info)
     model$compilation$ctx_weights <- graph_info$ctx_weights
     model$compilation$buffer      <- graph_info$buffer
     ggml_free(graph_info$ctx_compute)
   }
+
+  # batch_norm running statistics for inference, from the trained weights.
+  # After the weights and buffer are attached: it calls ggml_predict().
+  model <- nn_bn_calibrate_functional(model, x)
 
   # Length of the metric vectors, not `epochs`: a callback may have stopped
   # training early, in which case every branch above truncated them.
@@ -3392,6 +3577,13 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
     val_accuracy   = val_acc_vec,
     epochs         = seq_along(train_loss_vec)
   )
+  # Several trained heads: no aggregate accuracy (as in Keras). It used to be
+  # head 0's accuracy under the model-wide name; the per-head
+  # train_<output>_accuracy columns below are the real metrics.
+  if (n_head > 1L) {
+    hist_list$train_accuracy <- NULL
+    hist_list$val_accuracy   <- NULL
+  }
 
   # Per-head metrics, named after the output layers ("train_<output>_loss",
   # "val_<output>_loss"), so it is visible which head is not learning -- the

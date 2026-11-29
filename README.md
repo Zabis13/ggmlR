@@ -314,7 +314,7 @@ preds <- ggml_predict(model, x_new)
 | Conv2D | `ggml_layer_conv_2d(filters, kernel_size, padding)` |
 | MaxPooling2D | `ggml_layer_max_pooling_2d(pool_size)` |
 | GlobalAvgPool2D | `ggml_layer_global_average_pooling_2d()` |
-| BatchNorm | `ggml_layer_batch_norm()` — batch mean/variance in training, running statistics at inference. (In the functional API the same function is per-sample RMS normalization; see its help page.) |
+| BatchNorm | `ggml_layer_batch_norm()` — batch mean/variance in training, running statistics at inference, in both the sequential and the functional API. (Functional models saved before 0.9.1, when it was RMS normalization there, keep that behaviour when loaded.) |
 | RMSNorm | `ggml_layer_rms_norm()` |
 | LayerNorm | `ggml_layer_layer_norm()` (centres as well as scales) |
 | Flatten | `ggml_layer_flatten()` |
@@ -458,13 +458,15 @@ optimizer's first.
 Sequential models and functional models with one input and one output are
 supported.
 
-**Batch norm.** A step normalizes each batch by its own statistics and does not
-update the running ones a sequential `batch_norm` predicts with; `ggml_fit()`
-recalibrates them after training, a trainer does not. Call
-`tr$calibrate_bn(x)` with representative inputs (up to 1024 rows are used)
-before predicting, snapshotting or saving — or fix the statistics with
-`ggml_freeze_bn_stats()`. Creating a trainer for a model with unfixed
-batch-norm layers warns once.
+**Batch norm.** A step normalizes each batch by its own statistics and updates
+the running ones a `batch_norm` (sequential or functional) predicts with:
+`running = (1 - momentum) * running + momentum * batch`, with the layer's
+`momentum` (default 0.1, PyTorch convention) and the batch's population
+variance, starting from 0 / 1. `tr$eval()` and `tr$predict()` leave them alone,
+as do layers fixed with `ggml_freeze_bn_stats()` (sequential models).
+`tr$calibrate_bn(x)` replaces them by the exact statistics of representative
+inputs (up to 1024 rows), as `ggml_fit()` does after training — useful after
+only a few steps.
 
 **Masked losses.** With `loss_mask`, the loss becomes a weighted MSE and `$step()`
 takes a `sample_weight`. `loss_mask = 1` gives one weight per sample;

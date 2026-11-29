@@ -156,14 +156,15 @@ test_that("bn-stats calls name what they cannot do", {
   x   <- ggml_input(shape = 4L)
   out <- x |> ggml_layer_batch_norm() |> ggml_layer_dense(2L)
   expect_error(ggml_freeze_bn_stats(ggml_model(inputs = x, outputs = out)),
-               "per-sample RMS")
+               "not supported for functional")
   expect_error(ggml_freeze_bn_stats(list()), "got an object of class 'list'")
 })
 
-test_that("a trainer warns about unfixed batch-norm and $calibrate_bn sets the statistics", {
+test_that("a trainer no longer warns about batch-norm, and $calibrate_bn sets the statistics", {
+  # The steps update the running statistics themselves now
+  # (test-trainer-bn-running.R); $calibrate_bn() is an optional exact recompute.
   d <- bn_data()
-  expect_warning(tr <- ggml_trainer(bn_model(), batch_size = 32L),
-                 "calibrate_bn")
+  expect_no_warning(tr <- ggml_trainer(bn_model(), batch_size = 32L))
   on.exit(tr$free())
   for (i in 1:3) tr$step(d$x, d$y)
 

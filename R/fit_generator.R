@@ -589,7 +589,7 @@ ggml_fit_generator <- function(model, generator, steps_per_epoch = NULL,
     weight_decay = model$compilation$weight_decay %||% 0
   )
 
-  model$layers <- graph_info$layers_built
+  model <- nn_store_trained_weights(model, graph_info)
   model$compilation$ctx_weights <- graph_info$ctx_weights
   model$compilation$buffer <- graph_info$buffer
 

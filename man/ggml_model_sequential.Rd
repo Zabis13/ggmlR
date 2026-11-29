@@ -13,6 +13,16 @@ A ggml_sequential_model object
 Creates an empty sequential model that layers can be added to using
 pipe (\code{|>}) operators.
 }
+\details{
+The model draws one \code{init_seed} from the global RNG when it is
+  created, and every set of initial weights (each \code{ggml_predict()} or
+  \code{ggml_evaluate()} before training, and the start of the first
+  \code{ggml_fit()}) is generated from it, leaving the global RNG as it was.
+  An untrained model therefore predicts the same on every call. Call
+  \code{set.seed()} before creating the model to make its initial weights
+  reproducible. The seed is saved by \code{ggml_save_model()}; a plain copy
+  of a model shares it, so copies start from the same weights.
+}
 \examples{
 \dontrun{
 model <- ggml_model_sequential() |>

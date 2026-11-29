@@ -183,13 +183,16 @@
 #'   \code{$update_target(target, tau = 1)}, \code{$model()},
 #'   \code{$calibrate_bn(x)}, \code{$set_lr(lr)}, \code{$n_steps()}, \code{$free()}.
 #' @section Batch norm:
-#'   A step normalizes each batch by its own statistics and does not update the
-#'   running ones a sequential \code{batch_norm} predicts with; \code{ggml_fit()}
-#'   recalibrates them after training, a trainer does not. Call
-#'   \code{$calibrate_bn(x)} with representative inputs (up to 1024 rows are
-#'   used) before predicting, snapshotting or saving -- or fix the statistics
-#'   with \code{\link{ggml_freeze_bn_stats}}. Creating a trainer for a model
-#'   with unfixed batch-norm layers warns once.
+#'   A step normalizes each batch by its own statistics and then updates the
+#'   running ones a \code{batch_norm} (sequential or functional) predicts with:
+#'   \code{running = (1 - momentum) * running + momentum * batch}, with the
+#'   layer's \code{momentum} (default 0.1, PyTorch convention) and the batch's
+#'   population variance, starting from mean 0 / variance 1. \code{$eval()} and
+#'   \code{$predict()} do not update them, nor are layers fixed with
+#'   \code{\link{ggml_freeze_bn_stats}} (sequential only) updated. After only a
+#'   few steps the estimates are still close to their start; \code{$calibrate_bn(x)}
+#'   replaces them by the exact statistics of representative inputs (up to 1024
+#'   rows are used), as \code{ggml_fit()} does after training.
 #' @export
 #' @seealso \link{ggmlR-optimization}
 #' @seealso \code{\link{ggml_fit_opt_gen}} for a generator-driven epoch loop,
@@ -259,15 +262,12 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
   use_ce_loss <- is.null(w_ne0) &&
     loss %in% c("categorical_crossentropy", "crossentropy", "cross_entropy")
 
-  if (is_seq && any(vapply(model$layers, function(l)
-        identical(l$type, "batch_norm") && !isTRUE(l$config$fixed_stats),
-        logical(1))))
-    warning("this model has batch_norm layers whose running statistics a trainer ",
-            "does not update; call $calibrate_bn(x) before predicting or saving, ",
-            "or fix them with ggml_freeze_bn_stats()", call. = FALSE)
+  # batch_norm running statistics are updated by every $step() (bn_stats = TRUE
+  # below; nn_bn_update_running), so there is nothing to warn about here.
 
   if (is_seq) {
-    graph_info  <- nn_build_graph(model, batch_size, logits_output = use_ce_loss)
+    graph_info  <- nn_build_graph(model, batch_size, logits_output = use_ce_loss,
+                                  bn_stats = TRUE)
     in_tensor   <- graph_info$inputs
     out_tensor  <- graph_info$outputs
     input_shape <- model$input_shape
@@ -275,7 +275,8 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
     to_ggml     <- function(x) .gen_to_ggml_layout(x, input_shape, vocab)
   } else {
     graph_info <- nn_build_functional_graph(model, batch_size, training = TRUE,
-                                            logits_output = use_ce_loss)
+                                            logits_output = use_ce_loss,
+                                            bn_stats = TRUE)
     # A model from ggml_load_model() carries its weights as R vectors that win
     # over any tensors at every graph build. The build above has just copied
     # them into the trainer's tensors; left in place they would shadow those
@@ -381,7 +382,12 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
     .gen_run_step(st$opt_ctx,
                   list(inputs = list(b$x), labels = list(b$y), weights = b$w),
                   st$result, backward)
-    if (backward) st$nstep <- st$nstep + 1L
+    if (backward) {
+      st$nstep <- st$nstep + 1L
+      # batch_norm running statistics: one momentum update per training step,
+      # from this batch's mean/variance (never in $eval() or $predict()).
+      nn_bn_update_running(st$graph$bn_stats, st$opt_ctx)
+    }
 
     ggml_opt_result_loss(st$result)[["loss"]]
   }
@@ -411,12 +417,7 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
 
   # The model as it stands, carrying the live weight tensors.
   current_model <- function() {
-    m <- st$model
-    if (is_seq) {
-      m$layers <- st$graph$layers_built
-    } else {
-      m$node_weights <- st$graph$node_weights
-    }
+    m <- nn_store_trained_weights(st$model, st$graph)
     m$compilation$ctx_weights <- st$graph$ctx_weights
     m$compilation$buffer <- st$graph$buffer
     m
@@ -441,18 +442,15 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
       current_model()
     },
 
-    # Running statistics of a sequential batch_norm from x, into the live
+    # Running statistics of the batch_norm layers/nodes from x, into the live
     # weights -- the step never updates them. Runs on the predict scheduler so
     # the training graph is left as it was.
     calibrate_bn = function(x) {
       check_alive()
-      if (!is_seq)
-        stop("$calibrate_bn(): a functional model has no batch-norm statistics ",
-             "(its batch_norm is per-sample RMS normalization)", call. = FALSE)
       if (is.null(st$pred_sched)) st$pred_sched <- new_sched()
       m <- current_model()
       m$compilation$sched <- st$pred_sched
-      nn_bn_calibrate(m, x)
+      if (is_seq) nn_bn_calibrate(m, x) else nn_bn_calibrate_functional(m, x)
       invisible(NULL)
     },
 
@@ -496,7 +494,7 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
         nn_build_functional_graph(m, batch_size_tr, training = FALSE)
       }
       ggml_free(gi$ctx_compute)
-      if (is_seq) m$layers <- gi$layers_built else m$node_weights <- gi$node_weights
+      m <- nn_store_trained_weights(m, gi)
       m$compilation$ctx_weights <- gi$ctx_weights
       m$compilation$buffer      <- gi$buffer
       m$compilation$sched       <- new_sched()

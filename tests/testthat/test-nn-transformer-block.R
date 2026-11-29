@@ -150,17 +150,16 @@ test_that("attention dropout trains and is inference-time identity", {
   x <- ggml_input(shape = c(S, D), name = "x")
   o <- x |> ggml_layer_attention(D, n_heads = 2L, dropout = 0.5)
   m <- ggml_compile(ggml_model(x, o), loss = "mse", backend = "cpu")
-  l <- ggml_fit(m, xa, y, epochs = 2L, batch_size = 4L,
-                verbose = 0L)$history$train_loss
-  expect_false(any(is.na(l)))
+  m <- ggml_fit(m, xa, y, epochs = 2L, batch_size = 4L, verbose = 0L)
+  expect_false(any(is.na(m$history$train_loss)))
 
-  # Dropout is training-only, so two predictions ought to agree exactly --
-  # and on its own this model's do. Not asserted here: after any other model
-  # has been built in the same test file, the two calls diverge by ~1.2. That
-  # is a bug outside this layer (see TODO.md); asserting it here would only pin
-  # the failure to the wrong place.
+  # Dropout is training-only, so two predictions must agree exactly. (This
+  # used to discard the fitted model, so it predicted with an untrained one,
+  # whose weights were re-drawn on every call -- see test-nn-init-seed.R.)
   p1 <- ggml_predict(m, xa, batch_size = N)
+  p2 <- ggml_predict(m, xa, batch_size = N)
   expect_false(any(is.na(p1)))
+  expect_identical(p1, p2)
   cleanup_tb(m)
 })
 

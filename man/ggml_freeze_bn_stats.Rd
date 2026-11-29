@@ -62,7 +62,5 @@ still normalizes each training batch by its own mean and variance, and its
 running statistics are still recalibrated after \code{ggml_fit()}.
 
 The fixed state is saved by \code{\link{ggml_save_model}}. Only sequential
-models carry running statistics; the functional \code{batch_norm} is a
-per-sample RMS normalization (see \code{\link{ggml_layer_batch_norm}}),
-already independent of the batch, and is refused with a message.
+models are supported for now; a functional model is refused with a message.
 }

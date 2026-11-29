@@ -4,24 +4,53 @@
 \alias{ggml_layer_batch_norm}
 \title{Add Batch Normalization Layer}
 \usage{
-ggml_layer_batch_norm(model, eps = 1e-05, name = NULL, trainable = TRUE)
+ggml_layer_batch_norm(
+  model,
+  eps = 1e-05,
+  name = NULL,
+  trainable = TRUE,
+  momentum = 0.1
+)
 }
 \arguments{
-\item{model}{A ggml_sequential_model object}
+\item{model}{A ggml_sequential_model object, or a \code{ggml_tensor_node}
+in the functional API.}
 
 \item{eps}{Small constant for numerical stability (default 1e-5)}
 
 \item{name}{Optional character name for the layer.}
 
 \item{trainable}{Logical; whether the layer weights are updated during training.}
+
+\item{momentum}{Momentum of the per-step running-statistics update a
+\code{\link{ggml_trainer}} applies, in the PyTorch convention:
+\code{running = (1 - momentum) * running + momentum * batch} (default 0.1;
+Keras's \code{momentum = 0.99} means the opposite). The variance is the
+population variance of the batch (as in Keras and \code{ag_batch_norm};
+PyTorch stores the unbiased one, \code{n / (n - 1)} larger). Running
+estimates start at mean 0 / variance 1. \code{ggml_fit()} does not use it:
+it computes the statistics exactly after training.}
 }
 \value{
 The model object with the batch_norm layer appended (invisibly).
 }
 \description{
-Applies normalization: RMS-normalizes the input, then scales by gamma
-and shifts by beta (both learnable). Uses \code{ggml_rms_norm} which
-supports backward pass for training.
+Batch normalization: normalizes each channel to zero mean and unit variance,
+then scales by gamma and shifts by beta (both learnable). The channel is the
+feature for a flat input, the last axis of a \code{c(seq, features)} input
+and \code{C} of a \code{c(H, W, C)} input; statistics pool over the batch
+and, for the latter two, over every position as well.
+}
+\details{
+During training the statistics of the current batch are used. At inference
+(\code{ggml_predict()}, \code{ggml_evaluate()}) the layer uses running
+estimates, computed once after \code{ggml_fit()} from the activations of up
+to 1024 training samples, so a prediction does not depend on which other
+samples share its batch. Works in both the sequential and the functional API.
+
+A functional model saved before batch_norm was real batch normalization (it
+used to be RMS normalization) keeps that behaviour when loaded, with a
+warning; rebuild and retrain it to switch.
 }
 \examples{
 \donttest{

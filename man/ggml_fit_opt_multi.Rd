@@ -71,7 +71,8 @@ element may have `on_train_begin(logs, state)` (once, before the first
 epoch), `on_epoch_begin(epoch, logs, state)` and/or
 `on_epoch_end(epoch, logs, state)`. `state` is a mutable environment with
 `stop`, `lr_ud` and `nepoch`. `logs` carries the aggregate metrics
-(`train_loss`, `train_accuracy`, `val_loss`, `val_accuracy`) and, for each
+(`train_loss`, `val_loss`, and with a single head also `train_accuracy`,
+`val_accuracy` -- several heads have no aggregate accuracy) and, for each
 head, `train_<head>_loss`, `train_<head>_accuracy`, `val_<head>_loss` and
 `val_<head>_accuracy` -- so a scheduler or early stopping can monitor one
 head rather than the total. Both phases are prefixed, so a head named
@@ -86,7 +87,8 @@ for heads whose loss is not cross-entropy.}
 }
 \value{
 Data frame with columns epoch, train_loss, train_accuracy, val_loss,
-  val_accuracy -- one row per epoch actually run, so a callback that stops
+  val_accuracy (with several heads only epoch, train_loss, val_loss: there is
+  no aggregate accuracy) -- one row per epoch actually run, so a callback that stops
   early shortens it. The per-head metrics come as attributes rather than
   columns, since they are matrices, each [nepoch_run x n_head] with columns
   named after the heads: \code{attr(h, "head_loss")},
