@@ -331,7 +331,7 @@ test_that("dp_train: 1 replica converges on simple regression", {
     n_gpu = 1L, n_iter = 60L, lr = 1e-2, verbose = FALSE
   )
 
-  expect_named(result, c("params", "loss_history", "model"))
+  expect_named(result, c("params", "loss_history", "model", "optimizer"))
   expect_length(result$loss_history, 60L)
   expect_lt(mean(tail(result$loss_history, 10)), result$loss_history[1])
 })
@@ -356,7 +356,7 @@ test_that("dp_train: 2 replicas — initial weight sync and no NaN", {
     target_fn  = function(s) s$y,
     n_gpu = 2L, n_iter = 8L, lr = 1e-2, verbose = FALSE
   )
-  expect_named(result, c("params", "loss_history", "model"))
+  expect_named(result, c("params", "loss_history", "model", "optimizer"))
   expect_length(result$loss_history, 8L)
   expect_false(any(is.nan(result$loss_history)))
 })
@@ -378,4 +378,47 @@ test_that("dp_train: returns loss_history of correct length", {
   )
   expect_length(result$loss_history, 20L)
   expect_true(all(is.finite(result$loss_history)))
+})
+
+# ---- dp_train: optimizer factory ----
+
+dp_fixed_model <- function() {
+  W <- ag_param(matrix(c(0.2, -0.1, 0.3, 0.05, -0.2, 0.1), 2L, 3L))
+  list(forward    = function(x) ag_matmul(W, x),
+       parameters = function() list(W = W))
+}
+dp_one_sample <- list(list(x = matrix(c(1, -0.5, 2), 3L, 1L),
+                           y = matrix(c(0.4, -0.3), 2L, 1L)))
+dp_run <- function(...) {
+  dp_train(make_model = dp_fixed_model, data = dp_one_sample,
+           loss_fn    = function(out, tgt) ag_mse_loss(out, tgt),
+           forward_fn = function(model, s) model$forward(s$x),
+           target_fn  = function(s) s$y,
+           n_gpu = 1L, verbose = FALSE, ...)
+}
+
+test_that("dp_train: optimizer factory takes one SGD step by hand", {
+  lr  <- 0.1
+  res <- dp_run(n_iter = 1L, optimizer = function(p) optimizer_sgd(p, lr = lr))
+  W0 <- matrix(c(0.2, -0.1, 0.3, 0.05, -0.2, 0.1), 2L, 3L)
+  x  <- dp_one_sample[[1]]$x; y <- dp_one_sample[[1]]$y
+  grad <- 2 * (W0 %*% x - y) %*% t(x) / length(y)   # d mean((Wx - y)^2) / dW
+  expect_equal(ggmlR:::.ag_data(res$params$W), W0 - lr * grad, tolerance = 1e-5)
+  expect_true(is.function(res$optimizer$step))
+})
+
+test_that("dp_train: no factory is the old Adam with lr", {
+  a <- dp_run(n_iter = 5L, lr = 1e-2)
+  b <- dp_run(n_iter = 5L, optimizer = function(p) optimizer_adam(p, lr = 1e-2))
+  expect_equal(ggmlR:::.ag_data(a$params$W), ggmlR:::.ag_data(b$params$W),
+               tolerance = 1e-6)
+  expect_equal(a$loss_history, b$loss_history, tolerance = 1e-6)
+})
+
+test_that("dp_train: optimizer argument is validated", {
+  f <- function(p) optimizer_sgd(p, lr = 0.1)
+  expect_error(dp_run(n_iter = 1L, lr = 1e-3, optimizer = f), "not both")  # lr equal to the default still errors
+  expect_error(dp_run(n_iter = 1L, optimizer = optimizer_sgd(list())), "must be a function")
+  expect_error(dp_run(n_iter = 1L, optimizer = function(p) list(step = function(g) NULL)),
+               "zero_grad")
 })

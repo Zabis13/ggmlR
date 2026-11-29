@@ -568,6 +568,103 @@ nn_loss_type_of <- function(loss_name) {
   )
 }
 
+# Resolve class_weight / sample_weight for ggml_fit() -- shared by the
+# sequential and functional paths so the rules cannot drift apart.
+#
+# Rules:
+#   * class_weight becomes one weight per row (by the row's argmax class) and
+#     then follows the sample_weight rules below.
+#   * Cross-entropy: the labels are scaled, CE(p, w*y) == w*CE(p, y) because
+#     ggml_cross_entropy_loss() is linear in the labels. Rows with w == 0 are
+#     dropped (`keep`): a zero label row has argmax 0 and would corrupt the
+#     accuracy, and dropping it leaves the loss of the other rows unchanged.
+#   * MSE: the weights go into the weighted-MSE loss node (a matrix is a
+#     per-output mask); scaling the labels would be wrong for squared error.
+#   * Any other loss (mae, huber, binary_crossentropy) is not linear in the
+#     labels and has no weighted loss node, so it is an error.
+# The loss is divided by the batch size, not by the sum of the weights (as in
+# Keras, unlike sklearn).
+#
+# `weighted_mse_error`: NULL where the weighted-MSE node is available,
+# otherwise the reason it is not, used as the error message.
+# Returns list(y, keep, weights, use_weighted_mse, loss_mask_ne0); `keep` is
+# NULL or the row indices to keep (applies to x as well), `weights` is the
+# vector / matrix for the dataset's weight tensor (weighted MSE only).
+nn_resolve_sample_weights <- function(y, loss, class_weight = NULL,
+                                      sample_weight = NULL,
+                                      weighted_mse_error = NULL,
+                                      verbose = 0) {
+  out <- list(y = y, keep = NULL, weights = NULL, use_weighted_mse = FALSE,
+              loss_mask_ne0 = NULL)
+  if (is.null(class_weight) && is.null(sample_weight)) return(out)
+  if (!is.null(class_weight) && !is.null(sample_weight)) {
+    stop("Specify either class_weight or sample_weight, not both.", call. = FALSE)
+  }
+  if (!is.null(class_weight)) {
+    # class_weight: named vector or list, e.g. c("0"=1, "1"=10) or list("0"=1, "1"=10)
+    # y must be one-hot; true class = argmax per row (0-based)
+    keys <- as.character(max.col(y, ties.method = "first") - 1L)
+    sample_weight <- unlist(class_weight)[keys]
+    if (anyNA(sample_weight)) {
+      stop("class_weight must cover all classes present in y.", call. = FALSE)
+    }
+    sample_weight <- as.numeric(sample_weight)
+  }
+  if (!is.numeric(sample_weight) || any(!is.finite(sample_weight)) ||
+      any(sample_weight < 0)) {
+    stop("Weights must be finite and non-negative.", call. = FALSE)
+  }
+
+  is_mse <- loss %in% c("mse", "mean_squared_error")
+  is_ce  <- nn_loss_is_ce(loss)
+  if (!is_mse && !is_ce) {
+    stop("class_weight/sample_weight are supported for cross-entropy and ",
+         "mean_squared_error only; loss '", loss, "' is not linear in the ",
+         "labels and has no weighted form.", call. = FALSE)
+  }
+
+  if (is.matrix(sample_weight)) {
+    if (!is_mse) {
+      stop("A matrix 'sample_weight' is a per-output loss mask and only ",
+           "applies to mean_squared_error; got loss '", loss, "'.", call. = FALSE)
+    }
+    if (nrow(sample_weight) != nrow(y)) {
+      stop("'sample_weight' must have one row per training sample (",
+           nrow(sample_weight), " rows for ", nrow(y), " samples).",
+           call. = FALSE)
+    }
+    if (ncol(sample_weight) != ncol(y)) {
+      stop("A matrix 'sample_weight' must have one column per output (",
+           ncol(sample_weight), " columns for ", ncol(y), " outputs).",
+           call. = FALSE)
+    }
+    out$loss_mask_ne0 <- ncol(sample_weight)
+  } else if (length(sample_weight) != nrow(y)) {
+    stop("sample_weight length must match number of training samples.",
+         call. = FALSE)
+  }
+
+  if (is_mse) {
+    if (!is.null(weighted_mse_error)) stop(weighted_mse_error, call. = FALSE)
+    out$use_weighted_mse <- TRUE
+    out$weights <- sample_weight
+    return(out)
+  }
+
+  # cross-entropy: scale the labels, drop zero-weight rows
+  keep <- which(sample_weight > 0)
+  if (length(keep) == 0L) stop("All weights are zero.", call. = FALSE)
+  if (length(keep) < nrow(y)) {
+    if (verbose > 0) {
+      message("Dropping ", nrow(y) - length(keep), " training sample(s) ",
+              "with zero weight.")
+    }
+    out$keep <- keep
+  }
+  out$y <- y[keep, , drop = FALSE] * sample_weight[keep]
+  out
+}
+
 # Is this a cross-entropy loss? CE training needs logits, since
 # ggml_cross_entropy_loss() applies its own softmax -- so a head with this loss
 # has its final softmax stripped when the training graph is built.
@@ -1318,7 +1415,9 @@ nn_bn_calibrate <- function(model, x) {
 #'   \item{batch_size}{Batch size (default: 32)}
 #'   \item{validation_split}{Fraction of data for validation (default: 0)}
 #'   \item{validation_data}{Optional list(x_val, y_val) for validation. Overrides validation_split.}
-#'   \item{class_weight}{Named vector of weights per class, e.g. c("0"=1, "1"=10). Cannot be used with sample_weight.}
+#'   \item{class_weight}{Named vector of weights per class, e.g. c("0"=1, "1"=10).
+#'     Turned into one weight per sample (by the class of each row) and then
+#'     treated as \code{sample_weight}. Cannot be used with sample_weight.}
 #'   \item{sample_weight}{Per-sample weights: a numeric vector of length
 #'     \code{nrow(x)}, or -- for \code{mean_squared_error} only -- a
 #'     \code{nrow(x)} by \code{ncol(y)} matrix acting as a per-output loss mask.
@@ -1326,7 +1425,16 @@ nn_bn_calibrate <- function(model, x) {
 #'     Q-model needs: 1 on the action that has a TD target, 0 elsewhere. The
 #'     denominator is unchanged (\code{sum(w*(pred-y)^2)/nelements}), so masking
 #'     does not renormalise over the active outputs. Cannot be used with
-#'     class_weight.}
+#'     class_weight.
+#'
+#'     Weights (also those from \code{class_weight}) must be finite and
+#'     non-negative and are supported for cross-entropy (the labels are
+#'     scaled; samples with weight 0 are dropped from training, so they do not
+#'     distort the accuracy) and \code{mean_squared_error} (weighted loss
+#'     node); any other loss is an error. The loss is divided by the batch
+#'     size, not by the sum of the weights (as in Keras, unlike sklearn). The
+#'     weights also apply to the \code{validation_split} portion; rows from
+#'     \code{validation_data} carry weight 1.}
 #'   \item{verbose}{0 = silent, 1 = progress (default: 1)}
 #'   \item{shuffle}{Shuffle the data (default: TRUE). Shuffled once before the
 #'     train/validation split, then the training portion each epoch; the
@@ -1461,60 +1569,19 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
     stop("Model must be compiled before training. Call ggml_compile() first.")
   }
 
-  # Apply class_weight / sample_weight by scaling labels (one-hot)
-  # For cross-entropy: CE(p, w*y_onehot) = w * CE(p, y_onehot)
-  if (!is.null(class_weight) && !is.null(sample_weight)) {
-    stop("Specify either class_weight or sample_weight, not both.")
-  }
-  if (!is.null(class_weight)) {
-    # class_weight: named vector or list, e.g. c("0"=1, "1"=10) or list("0"=1, "1"=10)
-    # y must be one-hot; true class = argmax per row
-    true_classes <- max.col(y) - 1L  # 0-based
-    keys <- as.character(true_classes)
-    w <- unlist(class_weight)[keys]
-    if (anyNA(w)) stop("class_weight must cover all classes present in y.")
-    y <- y * w  # scale each row
-  }
-  # When TRUE, sample weights are applied through the weighted-MSE loss node
-  # (sum(w*(pred-y)^2)) instead of by scaling the labels, which would be wrong
-  # for squared error. CE is unaffected: CE(p, w*y) == w*CE(p, y).
-  # A matrix sample_weight is a per-output mask rather than one weight per
-  # sample; loss_mask_ne0 carries its width down to the loss node. NULL keeps
-  # the [1, ndata] layout, so the vector case is untouched.
-  use_weighted_mse <- FALSE
-  loss_mask_ne0 <- NULL
-  if (!is.null(sample_weight)) {
-    is_mse <- model$compilation$loss %in% c("mse", "mean_squared_error")
-
-    if (is.matrix(sample_weight)) {
-      if (!is_mse) {
-        stop("A matrix 'sample_weight' is a per-output loss mask and only ",
-             "applies to mean_squared_error; got loss '",
-             model$compilation$loss, "'.", call. = FALSE)
-      }
-      if (nrow(sample_weight) != nrow(y)) {
-        stop("'sample_weight' must have one row per training sample (",
-             nrow(sample_weight), " rows for ", nrow(y), " samples).",
-             call. = FALSE)
-      }
-      if (ncol(sample_weight) != ncol(y)) {
-        stop("A matrix 'sample_weight' must have one column per output (",
-             ncol(sample_weight), " columns for ", ncol(y), " outputs).",
-             call. = FALSE)
-      }
-      use_weighted_mse <- TRUE
-      loss_mask_ne0    <- ncol(sample_weight)
-    } else {
-      if (length(sample_weight) != nrow(y)) {
-        stop("sample_weight length must match number of training samples.")
-      }
-      if (is_mse) {
-        use_weighted_mse <- TRUE   # weights go into the loss node below, not y
-      } else {
-        y <- y * sample_weight     # cross-entropy: scaling the label is correct
-      }
-    }
-  }
+  # class_weight / sample_weight: rules in nn_resolve_sample_weights(), shared
+  # with the functional path. CE scales the labels (zero-weight rows dropped),
+  # MSE goes through the weighted-MSE loss node; a matrix sample_weight is a
+  # per-output mask whose width loss_mask_ne0 carries down to the loss node.
+  sw <- nn_resolve_sample_weights(y, model$compilation$loss,
+                                  class_weight = class_weight,
+                                  sample_weight = sample_weight,
+                                  verbose = verbose)
+  y                <- sw$y
+  sample_weight    <- sw$weights
+  use_weighted_mse <- sw$use_weighted_mse
+  loss_mask_ne0    <- sw$loss_mask_ne0
+  if (!is.null(sw$keep)) x <- slice_first_dim(x, sw$keep)
 
   # Shuffling before the split is only safe when the split is a fraction we
   # choose; an explicit validation_data set is positional and must stay put.

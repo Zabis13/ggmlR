@@ -2977,6 +2977,10 @@ nn_bn_calibrate_functional <- function(model, x) {
 #'   \code{\link{ggml_evaluate}} reports the same per-head quantities under the
 #'   bare \code{<output>_loss}, since a single evaluation has no train/val
 #'   phases to tell apart.
+#' @param class_weight,sample_weight Per-class / per-sample weights, with the
+#'   same rules as for sequential models (see \code{class_weight} and
+#'   \code{sample_weight} above). Functional models: one trained output only;
+#'   weighted \code{mean_squared_error} needs a single-input model.
 #' @param ... Additional arguments (ignored).
 #' @export
 ggml_fit.ggml_functional_model <- function(model, x, y,
@@ -2987,19 +2991,11 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
                                             verbose = 1L,
                                             shuffle = TRUE,
                                             callbacks = list(),
+                                            class_weight = NULL,
+                                            sample_weight = NULL,
                                             ...) {
   if (!model$compiled) {
     stop("Model must be compiled before training. Call ggml_compile() first.")
-  }
-
-  # These used to fall into `...` and be ignored without a word, so a masked
-  # loss silently trained every output.
-  dots <- names(list(...))
-  bad  <- intersect(c("sample_weight", "class_weight"), dots)
-  if (length(bad) > 0L) {
-    stop("'", paste(bad, collapse = "'/'"), "' is not supported by ggml_fit() ",
-         "for functional models. Use ggml_trainer(model, batch_size, ",
-         "loss_mask = ...) and pass sample_weight to $step().", call. = FALSE)
   }
 
   # Prepare input data (handles both single and multi-input)
@@ -3072,6 +3068,33 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
     head_widths <- NULL
   }
 
+  # class_weight / sample_weight: same rules as the sequential path
+  # (nn_resolve_sample_weights). Applied before the dataset exists, so every
+  # training loop below reads the already scaled labels.
+  if (!is.null(class_weight) || !is.null(sample_weight)) {
+    if (n_head > 1L) {
+      stop("class_weight/sample_weight with several trained outputs are not ",
+           "supported yet (one trained output only).", call. = FALSE)
+    }
+    if (!is.matrix(y)) y <- as.matrix(y)
+    sw <- nn_resolve_sample_weights(
+      y, loss_spec[[1L]]$loss,
+      class_weight = class_weight, sample_weight = sample_weight,
+      weighted_mse_error = if (is_multi)
+        "Weighted mean_squared_error (sample_weight with an MSE loss) is not available for multi-input models.",
+      verbose = verbose)
+    y <- sw$y
+    if (!is.null(sw$keep)) {
+      x_ggml <- x_ggml[rep((sw$keep - 1L) * ne_datapoint, each = ne_datapoint) +
+                         seq_len(ne_datapoint)]
+    }
+  } else {
+    sw <- list(weights = NULL, use_weighted_mse = FALSE, loss_mask_ne0 = NULL)
+  }
+  use_weighted_mse <- sw$use_weighted_mse
+  sample_weight    <- sw$weights
+  loss_mask_ne0    <- sw$loss_mask_ne0
+
   # Handle validation_data
   # Shuffling before the split is only safe when the split is a fraction we
   # choose; an explicit validation_data set is positional and must stay put.
@@ -3123,6 +3146,15 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
     n_train <- length(x_ggml)         %/% ne_datapoint
     x_ggml  <- c(x_ggml, xp_val$x_ggml)
     y       <- rbind(y, y_val)
+    # Validation rows carry no user weight (weight 1), as in the sequential path.
+    if (use_weighted_mse) {
+      sample_weight <- if (is.matrix(sample_weight)) {
+        rbind(sample_weight,
+              matrix(1.0, nrow = n_val, ncol = ncol(sample_weight)))
+      } else {
+        c(sample_weight, rep(1.0, n_val))
+      }
+    }
     validation_split <- n_val / (n_train + n_val)
     # The split is positional: these rows ARE the user's validation set. A
     # pre-split shuffle would mix them back into training, so it is suppressed
@@ -3143,6 +3175,13 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
     keep_idx <- seq_len(usable * ne_datapoint)
     x_ggml   <- x_ggml[keep_idx]
     y        <- y[seq_len(usable), , drop = FALSE]
+    if (use_weighted_mse) {
+      sample_weight <- if (is.matrix(sample_weight)) {
+        sample_weight[seq_len(usable), , drop = FALSE]
+      } else {
+        sample_weight[seq_len(usable)]
+      }
+    }
     n_samples <- usable
   }
 
@@ -3165,6 +3204,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
   loss_types   <- vapply(loss_spec, function(s) s$loss_type, integer(1))
   loss_weights <- vapply(loss_spec, function(s) s$weight,    numeric(1))
   loss_type    <- loss_types[[1L]]  # single-head path below uses this
+  # sample_weight with MSE: the weighted loss node reads the dataset's weights
+  if (use_weighted_mse) loss_type <- ggml_opt_loss_type_weighted_mse()
 
   # Cross-entropy training needs logits, because ggml_cross_entropy_loss()
   # softmaxes its own input.
@@ -3204,6 +3245,15 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
     )
     ggml_backend_tensor_set_data(ggml_opt_dataset_data(dataset),   x_ggml)
     ggml_backend_tensor_set_data(ggml_opt_dataset_labels(dataset), y_ggml)
+    # Weighted MSE: [1, ndata] (one weight per sample) or [n_out, ndata] (a
+    # per-output mask, transposed like the labels), as in the sequential path.
+    if (use_weighted_mse) {
+      w_ne0 <- if (is.null(loss_mask_ne0)) 1L else as.integer(loss_mask_ne0)
+      ggml_backend_tensor_set_data(
+        ggml_opt_dataset_weights(dataset, w_ne0),
+        if (is.matrix(sample_weight)) as.numeric(t(sample_weight))
+        else as.numeric(sample_weight))
+    }
 
     graph_info <- nn_build_functional_graph(model, batch_size, training = TRUE,
                                             logits_output = use_ce_loss)
@@ -3286,6 +3336,7 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         shuffle_all    = shuffle_all,
         callbacks      = callbacks,
         silent         = (verbose == 0L),
+        loss_mask_ne0  = loss_mask_ne0,
         weight_decay   = model$compilation$weight_decay %||% 0,
         max_grad_norm   = model$compilation$max_grad_norm
       )
@@ -3307,6 +3358,7 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         ctx_compute = graph_info$ctx_compute,
         inputs      = fit_input,
         outputs     = fit_output,
+        loss_mask_ne0 = loss_mask_ne0,
         weight_decay = model$compilation$weight_decay %||% 0,
         max_grad_norm = model$compilation$max_grad_norm
       )

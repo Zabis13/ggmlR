@@ -359,7 +359,16 @@ clip_grad_norm <- function(params, grads, max_norm) {
 #' @param n_gpu Number of GPU replicas (default: all available Vulkan devices,
 #'   minimum 1).
 #' @param n_iter Number of training iterations (passes over \code{data}).
-#' @param lr Learning rate for Adam optimizer (default 1e-3).
+#' @param lr Learning rate for the default Adam optimizer (default 1e-3).
+#'   Only used when \code{optimizer} is \code{NULL}; giving both is an error.
+#' @param optimizer Optional optimizer factory: a function \code{(params)}
+#'   returning an optimizer built on \code{params}, e.g.
+#'   \code{function(p) optimizer_sgd(p, lr = 0.01, momentum = 0.9)}.  It is
+#'   called once, after the replicas exist, with the parameters of replica 0
+#'   (a ready optimizer object cannot be passed, since those parameters are
+#'   created inside \code{dp_train()}).  The result must have \code{$step()}
+#'   and \code{$zero_grad()} methods.  \code{NULL} (default) uses
+#'   \code{optimizer_adam(params, lr = lr)}.
 #' @param max_norm Gradient clipping threshold (default \code{Inf} = no clip).
 #' @param verbose Print loss every \code{verbose} iterations, or \code{FALSE}
 #'   to suppress output.
@@ -368,6 +377,10 @@ clip_grad_norm <- function(params, grads, max_norm) {
 #'     \item{\code{params}}{Named list of final parameters (from replica 0).}
 #'     \item{\code{loss_history}}{Numeric vector of per-iteration mean loss.}
 #'     \item{\code{model}}{Replica 0 model object.}
+#'     \item{\code{optimizer}}{The optimizer used.  Its state (moments, step
+#'       count) is bound to the parameters of replica 0, i.e. to
+#'       \code{params} / \code{model} above; keep using it with that model
+#'       to continue training.}
 #'   }
 #' @export
 #' @examples
@@ -400,7 +413,20 @@ dp_train <- function(make_model,
                      n_iter     = 10L,
                      lr         = 1e-3,
                      max_norm   = Inf,
-                     verbose    = 10L) {
+                     verbose    = 10L,
+                     optimizer  = NULL) {
+  # A silently ignored lr is a wrong experiment; missing() rather than a
+  # comparison with the default, so an explicit lr = 1e-3 is caught too.
+  if (!is.null(optimizer)) {
+    if (!is.function(optimizer)) {
+      stop("'optimizer' must be a function (params) returning an optimizer, ",
+           "e.g. function(p) optimizer_sgd(p, lr = 0.01).", call. = FALSE)
+    }
+    if (!missing(lr)) {
+      stop("Give either 'lr' (for the default Adam) or 'optimizer', not both; ",
+           "set the learning rate inside the optimizer factory.", call. = FALSE)
+    }
+  }
 
   # ---- determine n_gpu ----
   if (is.null(n_gpu)) {
@@ -442,7 +468,15 @@ dp_train <- function(make_model,
   }
 
   # ---- optimizer on replica 0 ----
-  opt <- optimizer_adam(replicas[[1L]]$parameters(), lr = lr)
+  opt <- if (is.null(optimizer)) {
+    optimizer_adam(replicas[[1L]]$parameters(), lr = lr)
+  } else {
+    optimizer(replicas[[1L]]$parameters())
+  }
+  if (!is.function(opt$step) || !is.function(opt$zero_grad)) {
+    stop("The 'optimizer' factory must return an object with $step() and ",
+         "$zero_grad() methods.", call. = FALSE)
+  }
 
   # ---- helper: copy weights from replica 0 to replica i ----
   .sync_weights <- function(i) {
@@ -582,7 +616,8 @@ dp_train <- function(make_model,
   list(
     params       = replicas[[1L]]$parameters(),
     loss_history = loss_history,
-    model        = replicas[[1L]]
+    model        = replicas[[1L]],
+    optimizer    = opt
   )
 }
 

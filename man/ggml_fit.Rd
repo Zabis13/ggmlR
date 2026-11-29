@@ -18,6 +18,8 @@
   verbose = 1L,
   shuffle = TRUE,
   callbacks = list(),
+  class_weight = NULL,
+  sample_weight = NULL,
   ...
 )
 
@@ -69,6 +71,11 @@ is reshuffled each epoch while the validation portion stays fixed.  Set to
   bare \code{<output>_loss}, since a single evaluation has no train/val
   phases to tell apart.}
 
+\item{class_weight, sample_weight}{Per-class / per-sample weights, with the
+same rules as for sequential models (see \code{class_weight} and
+\code{sample_weight} above). Functional models: one trained output only;
+weighted \code{mean_squared_error} needs a single-input model.}
+
 \item{...}{Arguments passed to the appropriate implementation.}
 }
 \value{
@@ -92,7 +99,9 @@ delegates to the low-level optimizer loop (\code{ggml_fit_opt}).
   \item{batch_size}{Batch size (default: 32)}
   \item{validation_split}{Fraction of data for validation (default: 0)}
   \item{validation_data}{Optional list(x_val, y_val) for validation. Overrides validation_split.}
-  \item{class_weight}{Named vector of weights per class, e.g. c("0"=1, "1"=10). Cannot be used with sample_weight.}
+  \item{class_weight}{Named vector of weights per class, e.g. c("0"=1, "1"=10).
+    Turned into one weight per sample (by the class of each row) and then
+    treated as \code{sample_weight}. Cannot be used with sample_weight.}
   \item{sample_weight}{Per-sample weights: a numeric vector of length
     \code{nrow(x)}, or -- for \code{mean_squared_error} only -- a
     \code{nrow(x)} by \code{ncol(y)} matrix acting as a per-output loss mask.
@@ -100,7 +109,16 @@ delegates to the low-level optimizer loop (\code{ggml_fit_opt}).
     Q-model needs: 1 on the action that has a TD target, 0 elsewhere. The
     denominator is unchanged (\code{sum(w*(pred-y)^2)/nelements}), so masking
     does not renormalise over the active outputs. Cannot be used with
-    class_weight.}
+    class_weight.
+
+    Weights (also those from \code{class_weight}) must be finite and
+    non-negative and are supported for cross-entropy (the labels are
+    scaled; samples with weight 0 are dropped from training, so they do not
+    distort the accuracy) and \code{mean_squared_error} (weighted loss
+    node); any other loss is an error. The loss is divided by the batch
+    size, not by the sum of the weights (as in Keras, unlike sklearn). The
+    weights also apply to the \code{validation_split} portion; rows from
+    \code{validation_data} carry weight 1.}
   \item{verbose}{0 = silent, 1 = progress (default: 1)}
   \item{shuffle}{Shuffle the data (default: TRUE). Shuffled once before the
     train/validation split, then the training portion each epoch; the

@@ -14,7 +14,8 @@ dp_train(
   n_iter = 10L,
   lr = 0.001,
   max_norm = Inf,
-  verbose = 10L
+  verbose = 10L,
+  optimizer = NULL
 )
 }
 \arguments{
@@ -42,12 +43,22 @@ minimum 1).}
 
 \item{n_iter}{Number of training iterations (passes over \code{data}).}
 
-\item{lr}{Learning rate for Adam optimizer (default 1e-3).}
+\item{lr}{Learning rate for the default Adam optimizer (default 1e-3).
+Only used when \code{optimizer} is \code{NULL}; giving both is an error.}
 
 \item{max_norm}{Gradient clipping threshold (default \code{Inf} = no clip).}
 
 \item{verbose}{Print loss every \code{verbose} iterations, or \code{FALSE}
 to suppress output.}
+
+\item{optimizer}{Optional optimizer factory: a function \code{(params)}
+returning an optimizer built on \code{params}, e.g.
+\code{function(p) optimizer_sgd(p, lr = 0.01, momentum = 0.9)}.  It is
+called once, after the replicas exist, with the parameters of replica 0
+(a ready optimizer object cannot be passed, since those parameters are
+created inside \code{dp_train()}).  The result must have \code{$step()}
+and \code{$zero_grad()} methods.  \code{NULL} (default) uses
+\code{optimizer_adam(params, lr = lr)}.}
 }
 \value{
 A list with:
@@ -55,6 +66,10 @@ A list with:
     \item{\code{params}}{Named list of final parameters (from replica 0).}
     \item{\code{loss_history}}{Numeric vector of per-iteration mean loss.}
     \item{\code{model}}{Replica 0 model object.}
+    \item{\code{optimizer}}{The optimizer used.  Its state (moments, step
+      count) is bound to the parameters of replica 0, i.e. to
+      \code{params} / \code{model} above; keep using it with that model
+      to continue training.}
   }
 }
 \description{
