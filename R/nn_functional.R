@@ -1118,6 +1118,13 @@ nn_dense_fan_in <- function(node, psh) {
   }
 }
 
+# Node types whose weights a second application of the same layer object
+# (same layer_id, from ggml_apply()) reuses. Read by the graph build and by the
+# broom methods, so a shared layer is counted once there.
+.nn_shareable_node_types <- c("dense", "batch_norm", "rms_norm", "layer_norm",
+                              "positional_embedding", "conv_2d", "conv_1d",
+                              "embedding", "lstm", "gru", "attention")
+
 #' Count the weight elements a functional node will allocate
 #'
 #' Mirrors the tensor shapes \code{nn_build_functional_node} creates in
@@ -1126,6 +1133,9 @@ nn_dense_fan_in <- function(node, psh) {
 #' count from the activations rather than a factor applied to them.
 #'
 #' Returns a double: a wide dense layer can exceed integer range on its own.
+#' The same count feeds tidy() / glance() of parsnip models. A shared layer
+#' (same layer_id) is counted at every application here, which only
+#' oversizes the context; the broom methods count it once.
 #'
 #' @return A double, the number of float elements the node's weights occupy.
 #' @noRd
@@ -1173,7 +1183,12 @@ nn_functional_weight_elements <- function(node, parent_shapes) {
       isz * 2 * units + units * 2 * units + 2 * units +
         isz * units + units * units + units + units
     },
-    0                                              # input, flatten, permute, reshape, dropout, ...
+    "input" = , "flatten" = , "permute" = , "reshape" = , "dropout" = , "add" = ,
+    "concatenate" = , "custom" = , "max_pooling_2d" = ,
+    "global_max_pooling_2d" = , "global_average_pooling_2d" = 0,
+    # A new node type must be listed: a silent 0 here undersizes ctx_weights
+    # and makes tidy()/glance() report too few parameters.
+    stop("Unknown node_type in weight count: ", node$node_type, call. = FALSE)
   )
 }
 
@@ -2256,10 +2271,7 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
   for (node in nodes_sorted) {
     layer_id     <- node$layer_id  # NULL for non-shared nodes
     is_shareable <- !is.null(layer_id) &&
-                    node$node_type %in% c("dense", "batch_norm", "rms_norm", "layer_norm",
-                                          "positional_embedding",
-                                          "conv_2d", "conv_1d", "embedding",
-                                          "lstm", "gru", "attention")
+                    node$node_type %in% .nn_shareable_node_types
 
     reuse_w <- if (is_shareable && !is.null(shared_weight_cache[[layer_id]])) {
       shared_weight_cache[[layer_id]]
@@ -2323,10 +2335,7 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
     # Skip init for secondary applications of a shared layer (by layer_id).
     layer_id     <- node$layer_id
     is_shareable <- !is.null(layer_id) &&
-                    node$node_type %in% c("dense", "batch_norm", "rms_norm", "layer_norm",
-                                          "positional_embedding",
-                                          "conv_2d", "conv_1d", "embedding",
-                                          "lstm", "gru", "attention")
+                    node$node_type %in% .nn_shareable_node_types
     if (is_shareable && layer_id %in% initialized_layer_ids) {
       next  # weights already initialized and params set by primary occurrence
     }

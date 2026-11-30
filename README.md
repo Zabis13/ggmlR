@@ -1574,9 +1574,22 @@ learner$model_fn <- function(task, n_features, n_out, pars) {
 learner$train(tsk("mtcars"))
 ```
 
-Only numeric features are supported: wrap the learner in a pipeline
-(`po("encode") %>>% po("scale") %>>% lrn("classif.ggml")`) when the task has
-factor columns. `mlr3`, `paradox`, `R6`, and `mlr3pipelines` are `Suggests`;
+Factor, ordered and character features need no encoding: each becomes an
+entity embedding inside the network (`embed_dim_max`, `embed_dim`; tune
+`embed_dim_max` with `ggml_search_space(factors = TRUE)`). Levels not seen in
+training map to a zero "unknown" row, with a warning.
+
+`$embed()` returns the activations of one layer for every row of a task --
+by default the last hidden layer -- as a matrix to feed another model:
+
+```r
+learner <- lrn("classif.ggml", hidden_layers = c(32L, 8L), epochs = 50L)
+learner$train(task)
+emb <- learner$embed(task)                   # rows x 8
+emb1 <- learner$embed(task, layer = "dense_1") # rows x 32 (names as in tidy())
+```
+
+`mlr3`, `paradox`, `R6`, and `mlr3pipelines` are `Suggests`;
 ggmlR only wires up the integration when they are installed.
 
 ## tidymodels / parsnip Integration
@@ -1615,7 +1628,63 @@ fit_reg <- fit(spec_reg, mpg ~ ., data = mtcars)
 predict(fit_reg, new_data = mtcars)
 ```
 
+Factor and character predictors become entity embeddings inside the network
+(`set_engine("ggml", embed_dim_max = ...)`, tunable via `ggml_embed_dim_max()`).
+With a formula, parsnip itself refuses factor levels it has not seen (as for
+`lm()`); with `fit_xy()` or a workflow they map to a zero "unknown" row.
+
+`predict(type = "raw")` returns layer embeddings -- by default the last hidden
+layer; any other layer by its name in `tidy()` or its row number:
+
+```r
+emb  <- predict(fit_reg, new_data = mtcars, type = "raw")         # rows x 32
+tidy(extract_fit_engine(fit_reg))                                  # layer names
+emb1 <- predict(fit_reg, mtcars, type = "raw", opts = list(layer = "dense_1"))
+```
+
+Outside the frameworks, `ggml_embed(model, x, layer)` does the same for any
+trained sequential, functional or `ag_sequential` model: inference mode
+(dropout off, batch norm on running statistics), rows = observations.
+
 `parsnip`, `tibble`, `rlang`, and `dials` are in `Suggests` — ggmlR only wires up the engine when they are installed.
+
+### Preprocessing steps (recipes / mlr3pipelines)
+
+Three steps, each as a `recipes` step and an `mlr3pipelines` PipeOp on one
+implementation; fitted on the training rows only, applied to new data:
+
+| recipes | mlr3pipelines | What it does |
+|---|---|---|
+| `step_ggml_pca()` | `po("ggml_pca")` | principal components; covariance on the GPU |
+| `step_ggml_embed()` | `po("ggml_embed")` | an MLP of the predictors trained on the outcome, its last hidden layer as new columns (factor predictors allowed) |
+| `step_ggml_umap()` | `po("ggml_umap")` | UMAP, any number of components; new rows are placed uwot-style (training points fixed) |
+
+```r
+library(recipes)
+rec <- recipe(Species ~ ., data = iris) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_ggml_umap(all_numeric_predictors(), num_comp = 2)
+bake(prep(rec), new_data = iris)
+
+# mlr3
+library(mlr3pipelines)
+graph <- po("ggml_pca", num_comp = 3) %>>% lrn("classif.ggml")
+```
+
+Placing new rows in a UMAP embedding needs their nearest training points. On
+the GPU this is one fused kernel (exact f32 distances with a per-row top-k, so
+only the k neighbours leave the device); on the CPU, chunked distance
+matrices. Timings for k = 15 (RX 9070 vs the CPU path, same process):
+
+| new rows | training rows | features | CPU, ms | GPU, ms | speed-up | same neighbour sets |
+|---:|---:|---:|---:|---:|---:|---:|
+| 500 | 2 000 | 20 | 78 | 3 | 26× | 1.0000 |
+| 2 000 | 10 000 | 50 | 1 012 | 26 | 39× | 1.0000 |
+| 5 000 | 20 000 | 50 | 4 507 | 122 | 37× | 0.9998 |
+| 5 000 | 50 000 | 64 | 11 349 | 275 | 41× | 1.0000 |
+
+The GPU kernel handles up to 64 features and k ≤ 32; beyond that the CPU path
+is used. `recipes` and `mlr3pipelines` are in `Suggests`.
 
 ## Single-cell GPU Acceleration (Seurat)
 

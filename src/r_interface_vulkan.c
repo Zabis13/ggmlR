@@ -1037,6 +1037,82 @@ SEXP R_ggml_knn_f32(SEXP backend_ptr, SEXP x_, SEXP n_, SEXP dims_, SEXP k_) {
 #endif
 }
 
+// Query-mode k-NN (knn_tiled.comp): for each of the n_q rows of q_, the k
+// nearest rows of the reference r_ (both passed row-major, dims each). Returns
+// list(idx, dist): n_q x k, idx 1-based into r_, sorted ascending per row;
+// unfilled slots (fewer than k reference rows) are NA. Limits: k <= 32,
+// dims <= 64 (the shader's fixed buffers) -- beyond them, an error, which the R
+// caller turns into its CPU path.
+SEXP R_ggml_knnx_f32(SEXP backend_ptr, SEXP r_, SEXP q_, SEXP n_r_, SEXP n_q_,
+                     SEXP dims_, SEXP k_) {
+#ifdef GGML_USE_VULKAN
+    ggml_backend_t backend = (ggml_backend_t)R_ExternalPtrAddr(backend_ptr);
+    if (backend == NULL || !ggml_backend_is_vk(backend)) {
+        error("R_ggml_knnx_f32: backend is not a valid Vulkan backend");
+    }
+
+    unsigned int n_r  = (unsigned int)asInteger(n_r_);
+    unsigned int n_q  = (unsigned int)asInteger(n_q_);
+    unsigned int dims = (unsigned int)asInteger(dims_);
+    unsigned int k    = (unsigned int)asInteger(k_);
+
+    if ((R_xlen_t)XLENGTH(r_) != (R_xlen_t)n_r * dims)
+        error("R_ggml_knnx_f32: reference length != n_r*dims");
+    if ((R_xlen_t)XLENGTH(q_) != (R_xlen_t)n_q * dims)
+        error("R_ggml_knnx_f32: query length != n_q*dims");
+    if (k == 0u || k > 32u)
+        error("R_ggml_knnx_f32: k must be in 1..32 (pipeline top-k capacity)");
+    if (dims == 0u || dims > 64u)
+        error("R_ggml_knnx_f32: dims must be in 1..64 (shader query buffer)");
+
+    float        *xr  = (float*)       R_alloc((size_t)n_r * dims, sizeof(float));
+    float        *xq  = (float*)       R_alloc((size_t)n_q * dims, sizeof(float));
+    unsigned int *idx = (unsigned int*)R_alloc((size_t)n_q * k,    sizeof(unsigned int));
+    float        *dst = (float*)       R_alloc((size_t)n_q * k,    sizeof(float));
+
+    double *rd = REAL(r_), *qd = REAL(q_);
+    for (R_xlen_t i = 0; i < (R_xlen_t)n_r * dims; i++) xr[i] = (float)rd[i];
+    for (R_xlen_t i = 0; i < (R_xlen_t)n_q * dims; i++) xq[i] = (float)qd[i];
+
+    bool ok = ggml_vk_knn_tiled_query_run(backend, xr, n_r, xq, n_q, idx, dst, dims, k);
+    if (!ok) error("R_ggml_knnx_f32: GPU dispatch failed");
+
+    // kernel writes row-major [i*k + r]; fill column-major n_q x k matrices,
+    // 0-based -> 1-based, sentinel 0xffffffff -> NA (as in R_ggml_knn_f32).
+    SEXP r_idx  = PROTECT(allocMatrix(INTSXP,  n_q, k));
+    SEXP r_dist = PROTECT(allocMatrix(REALSXP, n_q, k));
+    int    *ip = INTEGER(r_idx);
+    double *dp = REAL(r_dist);
+    for (unsigned int i = 0; i < n_q; i++) {
+        for (unsigned int r = 0; r < k; r++) {
+            unsigned int raw = idx[(size_t)i * k + r];
+            R_xlen_t     out = (R_xlen_t)i + (R_xlen_t)r * n_q;
+            if (raw == 0xffffffffu) {
+                ip[out] = NA_INTEGER;
+                dp[out] = NA_REAL;
+            } else {
+                ip[out] = (int)raw + 1;
+                dp[out] = (double)dst[(size_t)i * k + r];
+            }
+        }
+    }
+
+    SEXP res = PROTECT(allocVector(VECSXP, 2));
+    SET_VECTOR_ELT(res, 0, r_idx);
+    SET_VECTOR_ELT(res, 1, r_dist);
+    SEXP nms = PROTECT(allocVector(STRSXP, 2));
+    SET_STRING_ELT(nms, 0, mkChar("idx"));
+    SET_STRING_ELT(nms, 1, mkChar("dist"));
+    setAttrib(res, R_NamesSymbol, nms);
+
+    UNPROTECT(4);
+    return res;
+#else
+    error("Vulkan support not compiled");
+    return R_NilValue;
+#endif
+}
+
 // FP64 matmul (PoC): C = A %*% B in double on the GPU. a_ and b_ are passed
 // row-major (t(A) and t(B) from R, whose matrices are column-major), matching
 // the shader's row-major layout; the M*N result is returned row-major as a flat

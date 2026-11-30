@@ -46,7 +46,11 @@ layout(constant_id = 2) const uint MAXD = 64u;   // max feature dims staged to s
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-// X: n rows, dims floats each, row-major [row0_d0, row0_d1, ..., row1_d0, ...].
+// X: rows of dims floats each, row-major [row0_d0, row0_d1, ..., row1_d0, ...].
+// Candidates are rows 0..n_cand-1; query i reads row q_offset + i. Self mode
+// (one point set): n_cand = n, q_offset = 0, exclude_self = 1. Query mode (new
+// points against a reference set, e.g. the UMAP transform): X = [reference;
+// queries], n_cand = reference rows, q_offset = n_cand, exclude_self = 0.
 layout (binding = 0) readonly buffer X { float x[]; };
 // KNN_IDX: n * k uints, row-major [i*k + r] = the r-th nearest 0-based row of i.
 layout (binding = 1) writeonly buffer KnnIdx { uint knn_idx[]; };
@@ -54,9 +58,12 @@ layout (binding = 1) writeonly buffer KnnIdx { uint knn_idx[]; };
 layout (binding = 2) writeonly buffer KnnDist { float knn_dist[]; };
 
 layout (push_constant) uniform parameter {
-    uint n;       // number of rows (cells)
-    uint dims;    // number of feature columns
-    uint k;       // requested neighbours per row (k <= K capacity)
+    uint n;            // number of query rows (one workgroup each)
+    uint dims;         // number of feature columns (<= MAXD)
+    uint k;            // requested neighbours per row (k <= K capacity)
+    uint n_cand;       // candidate rows: 0..n_cand-1 of X
+    uint q_offset;     // query i is row q_offset + i of X
+    uint exclude_self; // 1: skip candidate j == i (self mode)
 } p;
 
 // The query row's features, staged once per workgroup.
@@ -78,7 +85,7 @@ void main() {
 
     // --- stage the query row into shared memory (cooperative load) ---
     [[unroll]] for (uint d = lx; d < p.dims; d += WG) {
-        q_row[d] = x[i * p.dims + d];
+        q_row[d] = x[(p.q_offset + i) * p.dims + d];
     }
     barrier();
 
@@ -96,8 +103,8 @@ void main() {
     }
 
     // --- sweep candidate rows j in a grid stride over the workgroup ---
-    for (uint j = lx; j < p.n; j += WG) {
-        if (j == i) {
+    for (uint j = lx; j < p.n_cand; j += WG) {
+        if (p.exclude_self != 0u && j == i) {
             continue;                          // exclude self
         }
         // squared Euclidean distance in f32

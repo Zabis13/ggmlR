@@ -8,16 +8,22 @@
 #' a default MLP built by \code{\link{ggml_default_mlp}} is used.
 #'
 #' @section Feature types:
-#' \code{numeric}, \code{integer} and \code{logical} features are supported
-#' (logical as 1/0). Convert factors with an mlr3
-#' pipeline step such as \code{mlr3pipelines::po("encode")} before passing the
-#' task to this learner.
+#' \code{numeric}, \code{integer} and \code{logical} features are used as
+#' numbers (logical as 1/0). \code{factor}, \code{ordered} and \code{character}
+#' features become entity embeddings inside the network: one table per feature
+#' of \code{min(embed_dim_max, ceiling(levels / 2))} columns (or
+#' \code{embed_dim}). Levels not seen in training, and \code{NA}, map to an
+#' "unknown" row; prediction warns once when it meets unseen levels. With
+#' factor features the default network is a functional model, and an autograd
+#' \code{model_fn} is refused.
 #'
 #' @section The \code{model_fn} field:
 #' A function with signature
 #' \preformatted{function(task, n_features, n_out, pars) -> ggml_sequential_model}
 #' where \code{task} is the training \code{\link[mlr3:TaskRegr]{TaskRegr}},
-#' \code{n_features} is the number of numeric features, \code{n_out} is always
+#' \code{n_features} is the number of input columns (numeric features, then
+#' one level-code column per factor feature; the layout is in
+#' \code{pars$tab_factors}, \code{NULL} without factors), \code{n_out} is always
 #' \code{1L} for this learner, and \code{pars} is a named list of the learner's
 #' current parameter values. The function must return an \strong{uncompiled}
 #' sequential model; the learner will call \code{\link{ggml_compile}} with the
@@ -100,6 +106,23 @@
       invisible(self)
     },
 
+    #' @description Embeddings: the output of one layer of the trained network
+    #'   for every row of \code{task} (see \code{\link{ggml_embed}}). Data are
+    #'   encoded as for prediction, so unseen factor levels map to the unknown
+    #'   row, with a warning.
+    #' @param task An mlr3 task with the training features.
+    #' @param layer Layer name (as in \code{tidy()}) or row number; \code{NULL}
+    #'   (default) = the last hidden layer.
+    #' @return A numeric matrix, rows = task rows, columns \code{emb_1}, ...
+    embed = function(task, layer = NULL) {
+      if (is.null(self$model))
+        stop("the learner has not been trained", call. = FALSE)
+      if (isTRUE(self$marshaled))
+        stop("the model is marshaled; call $unmarshal() first", call. = FALSE)
+      .ggmlr_tab_embed(self$model, task$data(cols = task$feature_names),
+                       layer = layer)
+    },
+
     #' @description Reverse a prior call to \code{$marshal()}.
     #' @param ... Additional arguments forwarded to
     #'   \code{\link[mlr3]{unmarshal_model}}.
@@ -155,7 +178,11 @@
         rate_step_size   = paradox::p_int(lower = 1L, default = 5L, tags = "train"),
         # Reproducibility: fixes weight init, dropout masks and shuffling.
         # Unset = non-deterministic. See ggml_set_seed().
-        seed             = paradox::p_int(tags = "train")
+        seed             = paradox::p_int(tags = "train"),
+        # Factor features: embedding size min(embed_dim_max, ceiling(levels / 2)),
+        # or embed_dim (one number, or a vector named by feature) when set.
+        embed_dim_max    = paradox::p_int(lower = 1L, default = 50L, tags = "train"),
+        embed_dim        = paradox::p_uty(tags = "train")
       )
 
       ps$values <- list(
@@ -176,7 +203,8 @@
         id             = "regr.ggml",
         param_set      = ps,
         predict_types  = "response",
-        feature_types  = c("numeric", "integer", "logical"),
+        feature_types  = c("numeric", "integer", "logical", "factor", "ordered",
+                           "character"),
         properties     = c("marshal", "weights"),
         packages       = c("mlr3", "ggmlR"),
         label          = "ggmlR Neural Network",

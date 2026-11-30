@@ -4,7 +4,12 @@
 \alias{ggml_search_space}
 \title{Default Search Space for the mlr3 ggml Learners}
 \usage{
-ggml_search_space()
+ggml_search_space(factors = FALSE)
+}
+\arguments{
+\item{factors}{Logical. \code{TRUE} adds \code{embed_dim_max} (2 to 50, log
+scale), the largest embedding size of factor features; use it for tasks
+that have them.}
 }
 \value{
 A named list of \code{TuneToken}s.

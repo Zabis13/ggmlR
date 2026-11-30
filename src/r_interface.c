@@ -45,12 +45,15 @@ extern SEXP R_ggml_umap_sgd(SEXP backend_ptr, SEXP coords, SEXP edges, SEXP weig
                             SEXP a_, SEXP b_, SEXP alpha0_, SEXP gamma_, SEXP seed_);
 extern SEXP R_ggml_dist_f32(SEXP backend_ptr, SEXP x_, SEXP n_, SEXP dims_);
 extern SEXP R_ggml_knn_f32(SEXP backend_ptr, SEXP x_, SEXP n_, SEXP dims_, SEXP k_);
+extern SEXP R_ggml_knnx_f32(SEXP backend_ptr, SEXP r_, SEXP q_, SEXP n_r_, SEXP n_q_,
+                            SEXP dims_, SEXP k_);
 extern SEXP R_ggml_matmul_f64(SEXP backend_ptr, SEXP a_, SEXP b_, SEXP M_, SEXP N_, SEXP K_);
 extern SEXP R_ggml_sparse_lognorm(SEXP backend_ptr, SEXP vals_, SEXP factor_,
                                   SEXP col_of_nnz_, SEXP nnz_, SEXP n_cols_);
 extern SEXP R_umap_sgd_cpu(SEXP embedding, SEXP from_, SEXP to_, SEXP weights_,
                            SEXP n_, SEXP ne_, SEXP n_epochs_, SEXP n_neg_,
-                           SEXP a_, SEXP b_, SEXP alpha0_, SEXP gamma_, SEXP seed_);
+                           SEXP a_, SEXP b_, SEXP alpha0_, SEXP gamma_, SEXP seed_,
+                           SEXP dim_);
 // Prioritized replay sum/min tree (r_per_tree.c)
 extern SEXP R_per_new(SEXP capacity_, SEXP alpha_);
 extern SEXP R_per_set(SEXP ptr, SEXP idx_, SEXP raw_);
@@ -1808,9 +1811,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"R_ggml_umap_sgd",                 (DL_FUNC) &R_ggml_umap_sgd,                 13},
     {"R_ggml_dist_f32",                 (DL_FUNC) &R_ggml_dist_f32,                  4},
     {"R_ggml_knn_f32",                  (DL_FUNC) &R_ggml_knn_f32,                   5},
+    {"R_ggml_knnx_f32",                 (DL_FUNC) &R_ggml_knnx_f32,                  7},
     {"R_ggml_matmul_f64",               (DL_FUNC) &R_ggml_matmul_f64,                6},
     {"R_ggml_sparse_lognorm",           (DL_FUNC) &R_ggml_sparse_lognorm,            6},
-    {"R_umap_sgd_cpu",                  (DL_FUNC) &R_umap_sgd_cpu,                  13},
+    {"R_umap_sgd_cpu",                  (DL_FUNC) &R_umap_sgd_cpu,                  14},
     {"R_per_new",                       (DL_FUNC) &R_per_new,                       2},
     {"R_per_set",                       (DL_FUNC) &R_per_set,                       3},
     {"R_per_sample",                    (DL_FUNC) &R_per_sample,                    2},

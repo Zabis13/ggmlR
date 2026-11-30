@@ -34,16 +34,22 @@ static inline double clampg(double g) {
     return g < -4.0 ? -4.0 : (g > 4.0 ? 4.0 : g);
 }
 
-// Y:      n*2 doubles, [x0,y0,x1,y1,...], updated IN PLACE (caller copies first).
+// Y:      n*dim doubles, point-major [p0_0..p0_{dim-1}, p1_0, ...], updated IN
+//         PLACE (caller copies first). dim = 2 is the original [x0,y0,x1,y1,...].
 // from/to: ne edge endpoints, 0-based (as stored in the graph).
 // w:      ne fuzzy weights, already normalised so max(w) = 1.
+// buf:    scratch of 2*dim doubles.
 // Mirrors the R reference line-for-line; see R/sc_umap.R:.ggmlr_umap_sgd.
-static void umap_sgd_run(double *Y, int n, const int *from, const int *to,
+// The per-component loops keep the 2-D operation order (all coordinates read
+// before any is written; squared distance summed from 0 in component order), so
+// dim = 2 gives bit-for-bit the results of the former 2-D-only code.
+static void umap_sgd_run(double *Y, int n, int dim, const int *from, const int *to,
                          const double *w, int ne, int n_epochs, int n_neg,
                          double a, double b, double alpha0, double gamma,
-                         uint32_t base_seed) {
+                         uint32_t base_seed, double *buf) {
     const double eps = 1e-3;
     const uint32_t golden = 2654435769u;   // 0x9e3779b9
+    double *yi = buf, *yo = buf + dim;     // copies of the two points' coords
 
     for (int epoch = 1; epoch <= n_epochs; ++epoch) {
         const double alpha = alpha0 * (1.0 - (double)(epoch - 1) / (double)n_epochs);
@@ -60,67 +66,70 @@ static void umap_sgd_run(double *Y, int n, const int *from, const int *to,
 
             const int i = from[e];
             const int j = to[e];
+            double *Pi = Y + (size_t)i * dim;
+            double *Pj = Y + (size_t)j * dim;
 
             // ---- attraction ----
-            double yix = Y[2*i], yiy = Y[2*i + 1];
-            double yjx = Y[2*j], yjy = Y[2*j + 1];
-            double dx = yix - yjx, dy = yiy - yjy;
-            double d2 = dx*dx + dy*dy;
+            double d2 = 0.0;
+            for (int k = 0; k < dim; ++k) { yi[k] = Pi[k]; yo[k] = Pj[k]; }
+            for (int k = 0; k < dim; ++k) { double dk = yi[k] - yo[k]; d2 += dk*dk; }
 
             if (d2 > 0.0) {
                 // coef = -2ab d2^(b-1) / (1 + a d2^b), as the R reference writes it
                 double coef = (-2.0 * a * b * pow(d2, b - 1.0)) / (1.0 + a * pow(d2, b));
-                double gx = clampg(coef * dx) * alpha;
-                double gy = clampg(coef * dy) * alpha;
-                Y[2*i]     = yix + gx;  Y[2*i + 1] = yiy + gy;
-                Y[2*j]     = yjx - gx;  Y[2*j + 1] = yjy - gy;
+                for (int k = 0; k < dim; ++k) {
+                    double g = clampg(coef * (yi[k] - yo[k])) * alpha;
+                    Pi[k] = yi[k] + g;
+                    Pj[k] = yo[k] - g;
+                }
             }
 
             // ---- repulsion against n_neg random negatives ----
             uint32_t rng = epoch_seed ^ (uint32_t)((uint32_t)e * golden);
-            for (int k = 0; k < n_neg; ++k) {
+            for (int s = 0; s < n_neg; ++s) {
                 rng = pcg_hash(rng);
                 int c = (int)(rng % (uint32_t)n);
                 if (c == i) continue;
+                double *Pc = Y + (size_t)c * dim;
 
                 // re-read i and c (freshest coords), mirroring Y[i,] - Y[c,] in R
-                double yixr = Y[2*i], yiyr = Y[2*i + 1];
-                double ycx  = Y[2*c], ycy  = Y[2*c + 1];
-                double rdx = yixr - ycx, rdy = yiyr - ycy;
-                double rd2 = rdx*rdx + rdy*rdy;
+                double rd2 = 0.0;
+                for (int k = 0; k < dim; ++k) { yi[k] = Pi[k]; yo[k] = Pc[k]; }
+                for (int k = 0; k < dim; ++k) { double dk = yi[k] - yo[k]; rd2 += dk*dk; }
 
-                double gx, gy;
                 if (rd2 > 0.0) {
                     double coef = (2.0 * gamma * b) / ((eps + rd2) * (1.0 + a * pow(rd2, b)));
-                    gx = clampg(coef * rdx) * alpha;
-                    gy = clampg(coef * rdy) * alpha;
+                    for (int k = 0; k < dim; ++k)
+                        Pi[k] = yi[k] + clampg(coef * (yi[k] - yo[k])) * alpha;
                 } else {
-                    gx = 4.0 * alpha;
-                    gy = 4.0 * alpha;
+                    for (int k = 0; k < dim; ++k) Pi[k] = yi[k] + 4.0 * alpha;
                 }
-                Y[2*i] = yixr + gx;  Y[2*i + 1] = yiyr + gy;
             }
         }
     }
 }
 
-// R entry point. embedding: n*2 doubles [x0,y0,...]; from/to: ne 0-based ints;
-// weights: ne doubles (normalised max=1). Returns the optimised n*2 vector.
+// R entry point. embedding: n*dim doubles, point-major; from/to: ne 0-based
+// ints; weights: ne doubles (normalised max=1). Returns the optimised n*dim
+// vector.
 SEXP R_umap_sgd_cpu(SEXP embedding, SEXP from_, SEXP to_, SEXP weights_,
                     SEXP n_, SEXP ne_, SEXP n_epochs_, SEXP n_neg_,
-                    SEXP a_, SEXP b_, SEXP alpha0_, SEXP gamma_, SEXP seed_) {
+                    SEXP a_, SEXP b_, SEXP alpha0_, SEXP gamma_, SEXP seed_,
+                    SEXP dim_) {
     const int n        = asInteger(n_);
     const int ne       = asInteger(ne_);
     const int n_epochs = asInteger(n_epochs_);
     const int n_neg    = asInteger(n_neg_);
+    const int dim      = asInteger(dim_);
     const double a      = asReal(a_);
     const double b      = asReal(b_);
     const double alpha0 = asReal(alpha0_);
     const double gamma  = asReal(gamma_);
     const uint32_t seed = (uint32_t)asInteger(seed_);
 
-    if ((R_xlen_t)XLENGTH(embedding) != (R_xlen_t)n * 2)
-        error("R_umap_sgd_cpu: embedding length != n*2");
+    if (dim < 1) error("R_umap_sgd_cpu: dim must be >= 1");
+    if ((R_xlen_t)XLENGTH(embedding) != (R_xlen_t)n * dim)
+        error("R_umap_sgd_cpu: embedding length != n*dim");
     if ((R_xlen_t)XLENGTH(from_) != (R_xlen_t)ne ||
         (R_xlen_t)XLENGTH(to_)   != (R_xlen_t)ne)
         error("R_umap_sgd_cpu: from/to length != ne");
@@ -128,12 +137,13 @@ SEXP R_umap_sgd_cpu(SEXP embedding, SEXP from_, SEXP to_, SEXP weights_,
         error("R_umap_sgd_cpu: weights length != ne");
 
     // copy the embedding so the input SEXP is not mutated in place
-    SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n * 2));
+    SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n * dim));
     double *Y = REAL(out);
-    memcpy(Y, REAL(embedding), (size_t)n * 2 * sizeof(double));
+    memcpy(Y, REAL(embedding), (size_t)n * dim * sizeof(double));
+    double *buf = (double *) R_alloc((size_t)2 * dim, sizeof(double));
 
-    umap_sgd_run(Y, n, INTEGER(from_), INTEGER(to_), REAL(weights_),
-                 ne, n_epochs, n_neg, a, b, alpha0, gamma, seed);
+    umap_sgd_run(Y, n, dim, INTEGER(from_), INTEGER(to_), REAL(weights_),
+                 ne, n_epochs, n_neg, a, b, alpha0, gamma, seed, buf);
 
     UNPROTECT(1);
     return out;

@@ -30,11 +30,14 @@ ggmlr_parsnip_fit_regr(
   rate_largest = 0.1,
   rate_step_size = 5L,
   max_grad_norm = Inf,
+  embed_dim_max = 50L,
+  embed_dim = NULL,
   ...
 )
 }
 \arguments{
-\item{x}{Numeric matrix of predictors.}
+\item{x}{Data frame of predictors: numeric, logical, factor or character
+(factor / character columns become entity embeddings).}
 
 \item{y}{Numeric response vector.}
 
@@ -87,6 +90,13 @@ schedules, `rate_reduction`/`rate_steps` for step and plateau,
 
 \item{max_grad_norm}{Clip gradients by global norm ([ggml_compile()]);
 `Inf` = off.}
+
+\item{embed_dim_max}{Largest embedding size of a factor / character
+predictor: each gets `min(embed_dim_max, ceiling(levels / 2))` columns
+(engine argument, tunable; dials object [ggml_embed_dim_max()]).}
+
+\item{embed_dim}{Embedding size given directly: one number for all factor
+predictors, or a vector named by predictor; wins over `embed_dim_max`.}
 
 \item{...}{Unused.}
 }

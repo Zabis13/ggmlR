@@ -166,6 +166,14 @@ GGML_BACKEND_API bool ggml_vk_knn_tiled_run(
     const float * x, unsigned int * knn_idx, float * knn_dist,
     unsigned int n, unsigned int dims, unsigned int k);
 
+// Query mode of the same kernel: for each of the n_q rows of x_q, the k nearest
+// rows of the reference x_r (indices 0-based into x_r, no self exclusion).
+// Same limits (k <= 32, dims <= 64); false if not Vulkan or beyond them.
+GGML_BACKEND_API bool ggml_vk_knn_tiled_query_run(
+    ggml_backend_t backend,
+    const float * x_r, unsigned int n_r, const float * x_q, unsigned int n_q,
+    unsigned int * knn_idx, float * knn_dist, unsigned int dims, unsigned int k);
+
 // FP64 matmul (PoC, benchmark only): C[M,N] = A[M,K] * B[K,N] entirely in
 // double, dispatched directly (no float conversion). Returns false if the
 // backend is not Vulkan or the device lacks fp64 support.

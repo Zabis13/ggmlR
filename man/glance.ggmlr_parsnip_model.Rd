@@ -19,7 +19,9 @@ A one-row tibble with columns: `mode`, `n_features`, `n_layers`,
 }
 \description{
 Returns a single-row [tibble][tibble::tibble] summarising the fitted model,
-in broom `glance()` style.
+in broom `glance()` style. `n_layers` and `total_params` are the row count
+and `sum(params)` of [tidy.ggmlr_parsnip_model()], for functional networks
+too (a shared layer counted once).
 }
 \examples{
 \dontshow{if (rlang::is_installed(c("parsnip", "tibble"))) withAutoprint(\{ # examplesIf}

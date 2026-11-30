@@ -2258,9 +2258,12 @@ static_assert(sizeof(vk_op_nms_push_constants) <= 256, "sizeof(vk_op_nms_push_co
 // vulkan-shaders/knn_tiled.comp exactly (three uints). k must equal the K
 // specialization constant the pipeline was created with.
 struct vk_op_knn_tiled_push_constants {
-    uint32_t n;
+    uint32_t n;            // query rows
     uint32_t dims;
     uint32_t k;
+    uint32_t n_cand;       // candidate rows 0..n_cand-1 of X
+    uint32_t q_offset;     // query i = row q_offset + i of X
+    uint32_t exclude_self; // 1 in self mode
 };
 static_assert(sizeof(vk_op_knn_tiled_push_constants) <= 256, "sizeof(vk_op_knn_tiled_push_constants) must be <= 256");
 

@@ -2,6 +2,10 @@
 
 * `ag_from_nn()` converts more layers (`conv_1d`, `embedding`, `lstm`, `gru`, `batch_norm` after a convolution); `nn_from_ag()` converts back.
 * `ag_from_nn()` now converts functional models (`ggml_model()`): one input and one output, `add` / `concatenate` merges, shared layers kept shared.
+* `mlp(engine = "ggml")` and the mlr3 learners `classif.ggml` / `regr.ggml` accept factor, ordered and character predictors: each becomes an entity embedding inside the network (`embed_dim_max`, `embed_dim`).
+* `tidy()` / `glance()` now describe functional networks (factor models, custom `model_fn`) node by node; they used to return an empty table and 0 parameters. Shared layers are counted once.
+* `ggml_embed()` returns a layer's activations (embeddings) of a trained model; also parsnip `predict(type = "raw")` and mlr3 `$embed()`.
+* Preprocessing steps `step_ggml_pca()`, `step_ggml_embed()`, `step_ggml_umap()` (recipes) and PipeOps `ggml_pca` / `ggml_embed` / `ggml_umap` (mlr3pipelines).
 
 # ggmlR 0.9.1
 

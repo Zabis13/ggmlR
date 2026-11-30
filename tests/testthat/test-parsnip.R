@@ -278,3 +278,87 @@ test_that("extract_fit_time() returns a one-row tibble with elapsed time", {
   expect_true(is.numeric(ft$elapsed))
   expect_true(is.finite(ft$elapsed) && ft$elapsed >= 0)
 })
+
+# Stage 2c: factor predictors reach the core as they are (predictor_indicators
+# = "none") and become entity embeddings.
+test_that("parsnip mlp: factor predictors train through embeddings", {
+  skip_if_not_installed("parsnip")
+  set.seed(7L)
+  n   <- 400L
+  lev <- sprintf("L%02d", 1:12)
+  eff <- setNames(seq(-3, 3, length.out = 12L)[sample.int(12L)], lev)
+  df  <- data.frame(f = factor(sample(lev, n, TRUE), levels = lev), x1 = rnorm(n))
+  df$y  <- unname(eff[as.character(df$f)]) + 0.5 * df$x1 + rnorm(n, sd = 0.05)
+  df$yc <- factor(ifelse(df$y > 0, "pos", "neg"), levels = c("neg", "pos"))
+
+  spec <- parsnip::mlp(mode = "regression", hidden_units = 16L, epochs = 60L,
+                       learn_rate = 0.01, dropout = 0) |>
+    parsnip::set_engine("ggml", seed = 1L, backend = "cpu", embed_dim_max = 3L)
+  f <- parsnip::fit(spec, y ~ f + x1, data = df)
+  expect_s3_class(f$fit$model, "ggml_functional_model")
+  expect_identical(f$fit$tab_factors$dims, c(f = 3L))
+  expect_identical(f$fit$n_features, 2L)                 # no indicator columns
+  p <- predict(f, df)
+  expect_lt(mean((p$.pred - df$y)^2), 0.1 * var(df$y))
+
+  # fit_xy() with a data frame takes the same path
+  fx <- parsnip::fit_xy(spec, x = df[c("f", "x1")], y = df$y)
+  expect_identical(fx$fit$tab_factors$fac, "f")
+
+  # Engine contract (fit_xy: new data reach the engine as they are): an unseen
+  # level is coded 0 ("unknown"), warns once and still predicts.
+  nd <- data.frame(f = factor("new"), x1 = 0)
+  expect_warning(pu <- predict(fx, nd), "f \\(1\\)")
+  expect_true(is.finite(pu$.pred))
+
+  # Formula path: parsnip rebuilds new data with model.frame(xlev = ...) and
+  # refuses the unseen level itself, before the engine runs -- as lm() does.
+  expect_error(predict(f, nd), "new level")
+
+  cl <- parsnip::mlp(mode = "classification", hidden_units = 16L, epochs = 60L,
+                     learn_rate = 0.01, dropout = 0) |>
+    parsnip::set_engine("ggml", seed = 1L, backend = "cpu")
+  fc <- parsnip::fit(cl, yc ~ f + x1, data = df)
+  pc <- predict(fc, df, type = "prob")
+  expect_identical(names(pc), c(".pred_neg", ".pred_pos"))
+  expect_gt(mean(predict(fc, df)$.pred_class == df$yc), 0.9)
+})
+
+test_that("parsnip mlp: embed_dim_max is a tunable engine argument", {
+  skip_if_not_installed("parsnip")
+  skip_if_not_installed("dials")
+  ed <- ggml_embed_dim_max()
+  expect_s3_class(ed, "quant_param")
+  expect_identical(dials::range_get(ed), list(lower = 2L, upper = 50L))
+
+  skip_if_not_installed("parsnip", "1.5.0")
+  tn <- generics::tunable(
+    parsnip::mlp() |> parsnip::set_engine("ggml", embed_dim_max = parsnip::tune()))
+  expect_true("embed_dim_max" %in% tn$name)
+})
+
+# A declared level with no training rows -- e.g. the "new" level that
+# recipes::step_novel() adds -- gets no embedding row (it would keep its random
+# init): it codes as 0, the zero "unknown" row, exactly like a level never seen.
+test_that("parsnip mlp: an empty factor level predicts like an unknown one", {
+  skip_if_not_installed("parsnip")
+  set.seed(5L)
+  lev <- c("a", "b", "c", "new")                        # "new" has no rows
+  df  <- data.frame(f = factor(sample(lev[1:3], 150L, TRUE), levels = lev),
+                    x1 = rnorm(150L))
+  y   <- as.integer(df$f) + df$x1
+  spec <- parsnip::mlp(mode = "regression", hidden_units = 8L, epochs = 5L) |>
+    parsnip::set_engine("ggml", seed = 1L, backend = "cpu")
+  fx <- parsnip::fit_xy(spec, x = df, y = y)
+
+  expect_identical(fx$fit$tab_factors$levels$f, c("a", "b", "c"))
+  expect_identical(fx$fit$tab_factors$cards, c(f = 4L))  # 3 levels + unknown row
+
+  expect_warning(p_new <- predict(fx, data.frame(f = factor("new", levels = lev), x1 = 0)),
+                 "f \\(1\\)")
+  expect_warning(p_unk <- predict(fx, data.frame(f = factor("zzz"), x1 = 0)),
+                 "f \\(1\\)")
+  p_na  <- predict(fx, data.frame(f = factor(NA, levels = lev), x1 = 0))
+  expect_equal(p_new$.pred, p_unk$.pred)
+  expect_equal(p_na$.pred, p_unk$.pred)
+})

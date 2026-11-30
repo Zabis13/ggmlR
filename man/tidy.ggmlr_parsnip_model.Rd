@@ -19,9 +19,20 @@ A [tibble][tibble::tibble] with columns: `layer` (name), `type`,
   `trainable` (logical).
 }
 \description{
-Returns one row per layer of the underlying sequential network, in
-broom style. Useful for comparing architectures across experiments in a
-R Markdown / Quarto report.
+Returns one row per layer of the underlying network, in broom style.
+Useful for comparing architectures across experiments in a R Markdown /
+Quarto report.
+}
+\details{
+For a sequential network the rows follow the layers. For a functional
+network (e.g. a model with factor predictors, or one from a user
+`model_fn`) there is one row per graph node except the inputs, in
+topological order -- not necessarily the order the layers were written in.
+Nodes without weights (add, concatenate, dropout, ...) are listed with 0
+parameters; `units` and `activation` are `NA` where a node has none. A
+shared layer (one layer object applied with [ggml_apply()] several times)
+carries its parameters on its first application and 0 on the others, so
+`sum(params)` is the number of weights the model holds.
 }
 \examples{
 \dontshow{if (rlang::is_installed(c("parsnip", "tibble"))) withAutoprint(\{ # examplesIf}

@@ -98,7 +98,8 @@ test_that("LearnerClassifGGML constructs and has the expected contract", {
   expect_s3_class(learner, "LearnerClassif")
   expect_equal(learner$id, "classif.ggml")
   expect_setequal(learner$predict_types, c("response", "prob"))
-  expect_setequal(learner$feature_types, c("numeric", "integer", "logical"))
+  expect_setequal(learner$feature_types, c("numeric", "integer", "logical",
+                                           "factor", "ordered", "character"))
   expect_true(all(c("multiclass", "twoclass", "marshal", "weights")
                   %in% learner$properties))
   expect_true("ggmlR" %in% learner$packages)
@@ -221,7 +222,8 @@ test_that("LearnerRegrGGML constructs and has the expected contract", {
   expect_s3_class(learner, "LearnerRegr")
   expect_equal(learner$id, "regr.ggml")
   expect_equal(learner$predict_types, "response")
-  expect_setequal(learner$feature_types, c("numeric", "integer", "logical"))
+  expect_setequal(learner$feature_types, c("numeric", "integer", "logical",
+                                           "factor", "ordered", "character"))
   expect_true("marshal" %in% learner$properties)
 })
 
@@ -507,4 +509,64 @@ test_that("ggml_unmarshal_model picks auto for GPU models, cpu for CPU models", 
   # an explicit backend still wins
   ggml_unmarshal_model(blob, backend = "gpu")
   expect_identical(got, "vulkan")
+})
+
+# ---------------------------------------------------------------------------
+# Stage 2d: factor / ordered / character features through embeddings
+# ---------------------------------------------------------------------------
+
+mlr3_fac_df <- function(n = 400L) {
+  set.seed(7L)
+  lev <- sprintf("L%02d", 1:12)
+  eff <- setNames(seq(-3, 3, length.out = 12L)[sample.int(12L)], lev)
+  df  <- data.frame(f  = factor(sample(lev, n, TRUE), levels = lev),
+                    o  = factor(sample(c("lo", "mid", "hi"), n, TRUE),
+                                levels = c("lo", "mid", "hi"), ordered = TRUE),
+                    s  = sample(c("u", "v"), n, TRUE),
+                    x1 = rnorm(n), stringsAsFactors = FALSE)
+  df$y  <- unname(eff[as.character(df$f)]) + 0.5 * df$x1 + rnorm(n, sd = 0.05)
+  df$yc <- factor(ifelse(df$y > 0, "pos", "neg"), levels = c("neg", "pos"))
+  df
+}
+
+test_that("mlr3 learners train on factor features and survive marshal", {
+  skip_if_no_mlr3()
+  df <- mlr3_fac_df()
+  task <- mlr3::as_task_regr(df[c("f", "o", "s", "x1", "y")], target = "y")
+  expect_setequal(task$feature_types$type, c("factor", "ordered", "character", "numeric"))
+
+  l <- mlr3::lrn("regr.ggml", hidden_layers = 16L, epochs = 60L, dropout = 0,
+                 learning_rate = 0.01, seed = 1L, backend = "cpu",
+                 embed_dim = c(o = 2L))
+  l$train(task)
+  expect_s3_class(l$model$model, "ggml_functional_model")
+  expect_identical(l$model$tab_factors$dims, c(f = 6L, o = 2L, s = 1L))
+  p <- l$predict(task)$response
+  expect_lt(mean((p - df$y)^2), 0.1 * var(df$y))
+
+  # marshal keeps the factor layout: same predictions after the roundtrip
+  l$marshal()
+  expect_true(l$marshaled)
+  l$unmarshal()
+  expect_identical(l$model$tab_factors$fac, c("f", "o", "s"))
+  expect_equal(l$predict(task)$response, p, tolerance = 1e-6)
+
+  tc <- mlr3::as_task_classif(df[c("f", "o", "s", "x1", "yc")], target = "yc")
+  lc <- mlr3::lrn("classif.ggml", hidden_layers = 16L, epochs = 60L, dropout = 0,
+                  learning_rate = 0.01, seed = 1L, backend = "cpu",
+                  predict_type = "prob")
+  lc$train(tc)
+  pc <- lc$predict(tc)
+  expect_gt(pc$score(mlr3::msr("classif.acc")), 0.9)
+})
+
+test_that("ggml_search_space(factors = TRUE) adds embed_dim_max", {
+  skip_if_no_mlr3()
+  skip_if_not_installed("paradox")
+  expect_false("embed_dim_max" %in% names(ggml_search_space()))
+  ss <- ggml_search_space(factors = TRUE)
+  expect_true("embed_dim_max" %in% names(ss))
+  l <- mlr3::lrn("regr.ggml")
+  expect_silent(l$param_set$set_values(.values = ss))
+  expect_error(ggml_search_space(factors = NA), "TRUE or FALSE")
 })

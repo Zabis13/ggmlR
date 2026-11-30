@@ -205,36 +205,50 @@ bool ggml_vk_pairwise_dist_run(
 // Tiled fused k-NN — the honest-f32 GPU nearest-neighbour search that never
 // materialises the n x n distance matrix (see vulkan-shaders/knn_tiled.comp).
 // One workgroup per query row computes and selects that row's k nearest in a
-// single dispatch; the only outputs are the n*k neighbour indices (0-based) and
-// n*k Euclidean distances, sorted ascending per row. k must be <= the pipeline's
-// top-k capacity (the K specialization constant, 32). The prototype (with
-// GGML_BACKEND_API / extern "C") comes from ggml-vulkan.h.
-bool ggml_vk_knn_tiled_run(
+// single dispatch; the only outputs are the n_q*k neighbour indices (0-based,
+// into the candidate rows) and n_q*k Euclidean distances, sorted ascending per
+// row. k must be <= the pipeline's top-k capacity (the K specialization
+// constant, 32) and dims <= MAXD (64, the shared query-row buffer).
+//
+// Two modes share this body: self mode (one point set, x_q == nullptr: the k
+// nearest OTHER rows of x_c) and query mode (new points x_q against the
+// reference x_c, no self exclusion). The device buffer is [x_c ; x_q].
+static bool ggml_vk_knn_tiled_dispatch(
         ggml_backend_t backend,
-        const float * x,               // n * dims floats, row-major
-        unsigned int * knn_idx,        // n * k uints, row-major (out, 0-based rows)
-        float * knn_dist,              // n * k floats, row-major (out, Euclidean)
-        unsigned int n, unsigned int dims, unsigned int k) {
+        const float * x_c, unsigned int n_c,     // candidate rows
+        const float * x_q, unsigned int n_q,     // query rows (nullptr: self mode)
+        unsigned int * knn_idx, float * knn_dist,
+        unsigned int dims, unsigned int k) {
 
     if (!ggml_backend_is_vk(backend)) {
         return false;
     }
+    if (dims > 64u || k > 32u) {
+        return false;  // beyond MAXD / K: the shader's fixed-size buffers
+    }
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_device& device = ctx->device;
 
-    if (n == 0 || dims == 0 || k == 0) {
+    const bool self_mode = (x_q == nullptr);
+    if (self_mode) n_q = n_c;
+    if (n_q == 0 || n_c == 0 || dims == 0 || k == 0) {
         return true;  // nothing to do
     }
 
-    const size_t x_bytes   = (size_t)n * dims * sizeof(float);
-    const size_t idx_bytes = (size_t)n * k    * sizeof(uint32_t);
-    const size_t dst_bytes = (size_t)n * k    * sizeof(float);
+    const size_t c_bytes   = (size_t)n_c * dims * sizeof(float);
+    const size_t q_bytes   = self_mode ? 0 : (size_t)n_q * dims * sizeof(float);
+    const size_t x_bytes   = c_bytes + q_bytes;
+    const size_t idx_bytes = (size_t)n_q * k * sizeof(uint32_t);
+    const size_t dst_bytes = (size_t)n_q * k * sizeof(float);
 
-    // --- allocate device-local SSBOs and upload X ---
+    // --- allocate device-local SSBOs and upload X = [candidates ; queries] ---
     vk_buffer d_x   = ggml_vk_create_buffer_device(device, x_bytes);
     vk_buffer d_idx = ggml_vk_create_buffer_device(device, idx_bytes);
     vk_buffer d_dst = ggml_vk_create_buffer_device(device, dst_bytes);
-    ggml_vk_buffer_write(d_x, 0, x, x_bytes);
+    ggml_vk_buffer_write(d_x, 0, x_c, c_bytes);
+    if (!self_mode) {
+        ggml_vk_buffer_write(d_x, c_bytes, x_q, q_bytes);
+    }
 
     // Compile the pipeline and (on non-push drivers) allocate one descriptor set
     // for the single dispatch — same lazy-compile guard as the paths above.
@@ -242,24 +256,27 @@ bool ggml_vk_knn_tiled_run(
     ctx->descriptor_set_idx = 0;
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_knn_tiled, 1);
 
-    // --- record one command buffer: a single 1D dispatch, one group per row ---
+    // --- record one command buffer: a single dispatch, one group per query ---
     vk_context subctx = ggml_vk_create_context(ctx, ctx->compute_cmd_pool);
     ggml_vk_ctx_begin(device, subctx);
 
     vk_op_knn_tiled_push_constants pc{};
-    pc.n    = n;
-    pc.dims = dims;
-    pc.k    = k;
+    pc.n            = n_q;
+    pc.dims         = dims;
+    pc.k            = k;
+    pc.n_cand       = n_c;
+    pc.q_offset     = self_mode ? 0u : n_c;
+    pc.exclude_self = self_mode ? 1u : 0u;
 
     // wg_denoms for this pipeline are {1,1,1} (see create_pipeline), so elements
-    // are workgroup counts directly — one workgroup per query row. A flat n on X
-    // exceeds maxComputeWorkGroupCount[0] (65535 on NVIDIA; AMD is ~2^31, which is
-    // why this only bit on the T4) once n > 65535. Stack the rows on a 2D grid:
-    // X width = min(n, 65535), Y = ceil(n / X). The shader recovers the linear
-    // row as gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x.
+    // are workgroup counts directly — one workgroup per query row. A flat count
+    // on X exceeds maxComputeWorkGroupCount[0] (65535 on NVIDIA; AMD is ~2^31,
+    // which is why this only bit on the T4) once n_q > 65535. Stack the rows on a
+    // 2D grid: X width = min(n_q, 65535), Y = ceil(n_q / X). The shader recovers
+    // the linear row as gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x.
     const uint32_t max_wg = device->properties.limits.maxComputeWorkGroupCount[0];
-    const uint32_t wg_x   = std::min(n, std::min(max_wg, 65535u));
-    const uint32_t wg_y   = CEIL_DIV(n, wg_x);
+    const uint32_t wg_x   = std::min(n_q, std::min(max_wg, 65535u));
+    const uint32_t wg_y   = CEIL_DIV(n_q, wg_x);
     const std::array<uint32_t, 3> elements = { wg_x, wg_y, 1 };
 
     ggml_vk_dispatch_pipeline(
@@ -285,6 +302,33 @@ bool ggml_vk_knn_tiled_run(
     ggml_vk_destroy_buffer(d_dst);
 
     return true;
+}
+
+// Self mode: for each of the n rows of x, the k nearest OTHER rows.
+bool ggml_vk_knn_tiled_run(
+        ggml_backend_t backend,
+        const float * x,               // n * dims floats, row-major
+        unsigned int * knn_idx,        // n * k uints, row-major (out, 0-based rows)
+        float * knn_dist,              // n * k floats, row-major (out, Euclidean)
+        unsigned int n, unsigned int dims, unsigned int k) {
+    return ggml_vk_knn_tiled_dispatch(backend, x, n, nullptr, 0u,
+                                      knn_idx, knn_dist, dims, k);
+}
+
+// Query mode: for each of the n_q rows of x_q, the k nearest rows of the
+// reference x_r (indices 0-based into x_r). Used by the UMAP transform.
+bool ggml_vk_knn_tiled_query_run(
+        ggml_backend_t backend,
+        const float * x_r, unsigned int n_r,     // reference rows, row-major
+        const float * x_q, unsigned int n_q,     // query rows, row-major
+        unsigned int * knn_idx,                  // n_q * k uints (out)
+        float * knn_dist,                        // n_q * k floats (out)
+        unsigned int dims, unsigned int k) {
+    if (x_q == nullptr) {
+        return false;
+    }
+    return ggml_vk_knn_tiled_dispatch(backend, x_r, n_r, x_q, n_q,
+                                      knn_idx, knn_dist, dims, k);
 }
 
 // FP64 matmul (PoC): C[M,N] = A[M,K] * B[K,N] entirely in double, dispatched

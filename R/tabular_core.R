@@ -48,7 +48,12 @@
   rate_step_size   = 5L,
   # Early stopping after `patience` epochs without improvement of val_loss
   # (train_loss when there is no validation split); NULL = off.
-  patience         = NULL
+  patience         = NULL,
+  # Factor (and character) predictors go through entity embeddings: one table
+  # per factor of min(embed_dim_max, ceiling(levels / 2)) columns, unless
+  # embed_dim gives the size (one number for all, or a vector named by factor).
+  embed_dim_max    = 50L,
+  embed_dim        = NULL
 )
 
 .ggmlr_tab_schedules <- c("none", "step", "decay_time", "decay_expo", "cyclic",
@@ -87,15 +92,70 @@
       stop("'patience' must be NULL or one positive integer", call. = FALSE)
     spec$patience <- p
   }
+  em <- as.integer(spec$embed_dim_max)
+  if (length(em) != 1L || is.na(em) || em < 1L)
+    stop("'embed_dim_max' must be one positive integer", call. = FALSE)
+  spec$embed_dim_max <- em
   spec$epochs        <- as.integer(spec$epochs)
   spec$batch_size    <- as.integer(spec$batch_size)
   spec$verbose       <- as.integer(spec$verbose)
   spec
 }
 
-#' Predictors as a double matrix, in the column order of feature_names
+.ggmlr_tab_is_factor <- function(col) is.factor(col) || is.character(col)
+
+#' Factor layout of the training predictors
+#'
+#' @return NULL when there is no factor / character column; otherwise a list:
+#'   num (numeric column names), fac (factor column names), levels (named list),
+#'   cards (table rows per factor: levels + 1, row 0 = unknown / NA) and dims
+#'   (embedding size per factor), both named by factor.
 #' @noRd
-.ggmlr_tab_x <- function(x, feature_names = NULL) {
+.ggmlr_tab_factor_info <- function(x, spec) {
+  if (!is.data.frame(x)) return(NULL)
+  is_fac <- vapply(x, .ggmlr_tab_is_factor, logical(1))
+  if (!any(is_fac)) return(NULL)
+  fac <- names(x)[is_fac]
+  # Only levels that occur in the training rows get a table row. A declared but
+  # empty level (an unused factor level, the "new" level of recipes::step_novel())
+  # would get a row no gradient ever reaches, i.e. its random init; it maps to
+  # code 0 (unknown, zero-initialised) instead, like a level never seen.
+  lev <- lapply(x[fac], function(col)
+    if (is.factor(col)) levels(droplevels(col)) else sort(unique(col[!is.na(col)])))
+  n_lev <- lengths(lev)
+  if (any(n_lev < 1L))
+    stop("factor predictor(s) ", paste(fac[n_lev < 1L], collapse = ", "),
+         " have no levels with training rows", call. = FALSE)
+  dims <- setNames(pmin(spec[["embed_dim_max"]], ceiling(n_lev / 2)), fac)
+  ed <- spec[["embed_dim"]]   # [[ ]]: spec$embed_dim partially matches embed_dim_max
+  if (!is.null(ed)) {
+    if (!is.numeric(ed) || anyNA(ed) || any(ed < 1))
+      stop("'embed_dim' must hold positive integers", call. = FALSE)
+    if (is.null(names(ed))) {
+      if (length(ed) != 1L)
+        stop("an unnamed 'embed_dim' must be one number", call. = FALSE)
+      dims[] <- ed
+    } else {
+      unknown <- setdiff(names(ed), fac)
+      if (length(unknown))
+        stop("'embed_dim' names a column that is not a factor predictor: ",
+             paste(unknown, collapse = ", "), call. = FALSE)
+      dims[names(ed)] <- ed
+    }
+  }
+  list(num = names(x)[!is_fac], fac = fac, levels = lev,
+       cards = setNames(as.integer(n_lev + 1L), fac),
+       dims  = setNames(as.integer(dims), fac))
+}
+
+#' Predictors as a double matrix, in the column order of feature_names
+#'
+#' With a factor layout (from .ggmlr_tab_factor_info) the numeric columns come
+#' first, then one level-code column per factor: 1..L for the training levels,
+#' 0 for NA and for levels not seen in training (one warning per call). This is
+#' the input the "tab_features" node expects.
+#' @noRd
+.ggmlr_tab_x <- function(x, feature_names = NULL, factors = NULL) {
   if (is.data.frame(x)) {
     if (!is.null(feature_names)) {
       missing_cols <- setdiff(feature_names, names(x))
@@ -104,16 +164,51 @@
              paste(missing_cols, collapse = ", "), call. = FALSE)
       x <- x[, feature_names, drop = FALSE]
     }
+    if (!is.null(factors)) {
+      unseen <- character(0)
+      codes <- vapply(factors$fac, function(nm) {
+        col  <- as.character(x[[nm]])
+        code <- match(col, factors$levels[[nm]])
+        bad  <- is.na(code) & !is.na(col)
+        if (any(bad)) unseen <<- c(unseen, sprintf("%s (%d)", nm, sum(bad)))
+        code[is.na(code)] <- 0L
+        as.double(code)
+      }, numeric(nrow(x)))
+      if (length(unseen))
+        warning("levels not seen in training were treated as unknown: ",
+                paste(unseen, collapse = ", "), call. = FALSE)
+      x <- x[, factors$num, drop = FALSE]
+      if (nrow(x) == 1L) codes <- matrix(codes, nrow = 1L)
+      colnames(codes) <- factors$fac
+    }
     bad <- names(x)[!vapply(x, function(col)
       is.numeric(col) || is.logical(col), logical(1))]
     if (length(bad))
       stop("predictor column(s) ", paste(bad, collapse = ", "), " are not ",
-           "numeric or logical; factor predictors are not supported yet",
-           call. = FALSE)
+           "numeric, logical, factor or character", call. = FALSE)
   }
   x <- as.matrix(x)
   storage.mode(x) <- "double"
+  if (!is.null(factors)) x <- cbind(x, codes)
   x
+}
+
+#' Default MLP over numeric columns + factor embeddings (functional model)
+#'
+#' Same layers as ggml_default_mlp(), with the "tab_features" node in front.
+#' @noRd
+.ggmlr_tab_mlp <- function(factors, n_out, mode, hidden_layers, activation,
+                           dropout) {
+  inp <- ggml_input(shape = length(factors$num) + length(factors$fac))
+  h <- .ggmlr_tab_features(inp, n_num = length(factors$num),
+                           cards = factors$cards, dims = factors$dims)
+  for (units in hidden_layers) {
+    h <- ggml_layer_dense(h, units = units, activation = activation)
+    if (dropout > 0) h <- ggml_layer_dropout(h, rate = dropout)
+  }
+  out <- ggml_layer_dense(h, units = n_out,
+                          activation = if (mode == "classification") "softmax")
+  ggml_model(inp, out)
 }
 
 #' Outcome as the label matrix ggml_fit() wants
@@ -242,11 +337,17 @@
   ggml_set_seed(spec$seed)
 
   feature_names <- colnames(x)
-  xm <- .ggmlr_tab_x(x)
+  factors <- .ggmlr_tab_factor_info(x, spec)
+  xm <- .ggmlr_tab_x(x, factors = factors)
   yy <- .ggmlr_tab_y(y, mode, class_names)
   n_out <- ncol(yy$y)
+  # A user model_fn sees the layout too (it builds .ggmlr_tab_features itself).
+  spec$tab_factors <- factors
 
   builder <- model_fn %||% function(task, n_features, n_out, pars) {
+    if (!is.null(pars$tab_factors))
+      return(.ggmlr_tab_mlp(pars$tab_factors, n_out, mode, pars$hidden_layers,
+                            pars$activation, pars$dropout))
     ggml_default_mlp(
       n_features    = n_features,
       n_out         = n_out,
@@ -265,9 +366,14 @@
   }
 
   out <- list(model = model, class_names = yy$class_names, n_features = ncol(xm),
-              feature_names = feature_names, mode = mode, fit_time = NA_real_)
+              feature_names = feature_names, mode = mode, fit_time = NA_real_,
+              tab_factors = factors)
 
   if (inherits(model, "ag_sequential")) {
+    if (!is.null(factors))
+      stop(label, ": factor predictors are not supported by the autograd ",
+           "tradepath (ag_sequential model_fn): ",
+           paste(factors$fac, collapse = ", "), call. = FALSE)
     # The autograd loop runs a constant learning rate for a fixed number of
     # epochs; a schedule or early stopping would change the result, so refuse.
     if (!identical(spec$lr_schedule, "none") || !is.null(spec$patience))
@@ -331,7 +437,7 @@
 #'   as column names. Regression: numeric vector.
 #' @noRd
 .ggmlr_tab_predict <- function(obj, new_data) {
-  x <- .ggmlr_tab_x(new_data, obj$feature_names)
+  x <- .ggmlr_tab_x(new_data, obj$feature_names, obj[["tab_factors"]])
   model <- obj$model
   # [[ ]], not $: without a "mode" field (objects from before the core, or
   # unmarshaled ones) obj$mode partially matches obj$model and returns the model.
@@ -363,6 +469,9 @@
 #' layer width on a log scale, dropout, number of layers, optimizer and
 #' learning-rate schedule. Set them on a learner and tune with \pkg{mlr3tuning}.
 #'
+#' @param factors Logical. \code{TRUE} adds \code{embed_dim_max} (2 to 50, log
+#'   scale), the largest embedding size of factor features; use it for tasks
+#'   that have them.
 #' @return A named list of \code{TuneToken}s.
 #' @export
 #' @examples
@@ -372,11 +481,13 @@
 #'   learner$param_set$set_values(.values = ggml_search_space())
 #' }
 #' }
-ggml_search_space <- function() {
+ggml_search_space <- function(factors = FALSE) {
   if (!requireNamespace("paradox", quietly = TRUE))
     stop("ggml_search_space() needs the 'paradox' package.", call. = FALSE)
+  if (!is.logical(factors) || length(factors) != 1L || is.na(factors))
+    stop("'factors' must be TRUE or FALSE", call. = FALSE)
   tt <- paradox::to_tune
-  list(
+  c(list(
     learning_rate = tt(1e-4, 1e-1, logscale = TRUE),
     weight_decay  = tt(1e-6, 1e-1, logscale = TRUE),
     batch_size    = tt(16L, 256L, logscale = TRUE),
@@ -385,7 +496,7 @@ ggml_search_space <- function() {
     dropout       = tt(0, 0.5),
     optimizer     = tt(c("adam", "sgd")),
     lr_schedule   = tt(c("none", "cosine", "step", "decay_expo"))
-  )
+  ), if (factors) list(embed_dim_max = tt(2L, 50L, logscale = TRUE)))
 }
 
 #' Tabular-features node: numeric columns + factor embeddings (internal)

@@ -62,6 +62,31 @@ utils::globalVariables(c("object", "new_data", "self", "super", "private"))
   invisible(TRUE)
 }
 
+# mlr3pipelines PipeOps (preprocessing steps, R/preproc_*.R): built lazily, as
+# they inherit from a Suggests package, and added to mlr_pipeops idempotently.
+.register_mlr3pipelines <- function(...) {
+  if (!requireNamespace("mlr3pipelines", quietly = TRUE) ||
+      !requireNamespace("paradox", quietly = TRUE) ||
+      !requireNamespace("R6", quietly = TRUE)) {
+    return(invisible(FALSE))
+  }
+  tryCatch({
+    .ggmlr_state$PipeOpGGMLPCA <- .make_PipeOpGGMLPCA()
+    pipeops <- utils::getFromNamespace("mlr_pipeops", ns = "mlr3pipelines")
+    if (!pipeops$has("ggml_pca")) pipeops$add("ggml_pca", .ggmlr_state$PipeOpGGMLPCA)
+    .ggmlr_state$PipeOpGGMLEmbed <- .make_PipeOpGGMLEmbed()
+    if (!pipeops$has("ggml_embed"))
+      pipeops$add("ggml_embed", .ggmlr_state$PipeOpGGMLEmbed)
+    .ggmlr_state$PipeOpGGMLUMAP <- .make_PipeOpGGMLUMAP()
+    if (!pipeops$has("ggml_umap"))
+      pipeops$add("ggml_umap", .ggmlr_state$PipeOpGGMLUMAP)
+  }, error = function(e) {
+    message("ggmlR: could not register the mlr3pipelines PipeOps (",
+            conditionMessage(e), ")")
+  })
+  invisible(TRUE)
+}
+
 .onLoad <- function(libname, pkgname) {
   # Redirect GGML log messages through R's logging system.
   # The R callback suppresses DEBUG-level messages (scheduler realloc,
@@ -97,11 +122,16 @@ utils::globalVariables(c("object", "new_data", "self", "super", "private"))
   # internally, so stale hook invocations are safe.
   if (isNamespaceLoaded("mlr3"))    .register_mlr3()
   if (isNamespaceLoaded("parsnip")) .register_parsnip()
+  if (isNamespaceLoaded("mlr3pipelines")) .register_mlr3pipelines()
 
   setHook(packageEvent("mlr3",    "onLoad"), function(...) .register_mlr3())
   setHook(packageEvent("mlr3",    "attach"), function(...) .register_mlr3())
   setHook(packageEvent("parsnip", "onLoad"), function(...) .register_parsnip())
   setHook(packageEvent("parsnip", "attach"), function(...) .register_parsnip())
+  setHook(packageEvent("mlr3pipelines", "onLoad"),
+          function(...) .register_mlr3pipelines())
+  setHook(packageEvent("mlr3pipelines", "attach"),
+          function(...) .register_mlr3pipelines())
 }
 
 .onUnload <- function(libpath) {
@@ -109,6 +139,12 @@ utils::globalVariables(c("object", "new_data", "self", "super", "private"))
     learners <- utils::getFromNamespace("mlr_learners", ns = "mlr3")
     if (learners$has("classif.ggml")) learners$remove("classif.ggml")
     if (learners$has("regr.ggml"))    learners$remove("regr.ggml")
+  }
+  if (isNamespaceLoaded("mlr3pipelines")) {
+    pipeops <- utils::getFromNamespace("mlr_pipeops", ns = "mlr3pipelines")
+    if (pipeops$has("ggml_pca")) pipeops$remove("ggml_pca")
+    if (pipeops$has("ggml_embed")) pipeops$remove("ggml_embed")
+    if (pipeops$has("ggml_umap")) pipeops$remove("ggml_umap")
   }
 
   # Free the process-lifetime meta buffer-type cache while the DLL is still

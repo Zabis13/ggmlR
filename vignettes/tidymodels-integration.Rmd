@@ -127,8 +127,11 @@ collect_metrics(results)
 
 ## 5. Recipes for preprocessing
 
-ggmlR accepts only numeric features. Use `recipes` to handle factors,
-missing values, and scaling:
+Use `recipes` for missing values and scaling. Factor and character predictors
+need no dummy encoding with `mlp()`: the ggml engine turns each one into an
+entity embedding inside the network (see *Factor predictors* below). The
+linear-model engines (`linear_reg()`, `logistic_reg()`, `multinom_reg()`) still
+receive one-hot columns from parsnip.
 
 ```{r, eval=FALSE}
 library(recipes)
@@ -149,13 +152,35 @@ fit_obj <- fit(wf, data = iris)
 predict(fit_obj, new_data = iris)
 ```
 
-For datasets with factors:
+### Factor predictors
+
+Each factor (or character) predictor gets an embedding table of
+`min(embed_dim_max, ceiling(levels / 2))` columns; set `embed_dim_max`
+(tunable, `ggml_embed_dim_max()`) or `embed_dim` in `set_engine("ggml", ...)`.
 
 ```{r, eval=FALSE}
-rec <- recipe(Species ~ ., data = iris) |>
-  step_dummy(all_nominal_predictors()) |>
-  step_normalize(all_numeric_predictors())
+spec <- mlp(hidden_units = 32L, epochs = 20L) |>
+  set_engine("ggml", embed_dim_max = 8L) |>
+  set_mode("regression")
+fit_obj <- fit_xy(spec, x = train[c("store", "price")], y = train$sales)
 ```
+
+**Levels not seen in training.** The engine maps them, `NA`, and declared
+levels that have no training rows to a shared "unknown" row (zero-initialised)
+and warns once per `predict()`. Whether a new level gets that far depends on
+the interface:
+
+- `fit()` with a formula: parsnip rebuilds new data with `model.frame()` and
+  stops with "factor ... has new level ..." before the engine runs -- the same
+  as `lm()`.
+- `fit_xy()`: new data reach the engine as they are; the new level becomes
+  "unknown".
+- A workflow (formula or recipe): hardhat replaces the new level with `NA`
+  ("Novel level found in column ...") and the engine treats it as unknown.
+  `step_novel()` works as well: its empty `"new"` level also maps to the
+  unknown row.
+
+For data where new levels are expected, use `fit_xy()` or a workflow.
 
 ---
 

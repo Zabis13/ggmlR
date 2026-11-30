@@ -337,16 +337,18 @@
   ne <- length(graph$from)
   w  <- .ggmlr_umap_norm_weights(graph$weight)   # max(w) = 1, as C expects
 
-  coords <- as.double(t(embedding))              # [x0,y0,x1,y1,...]
+  dim <- ncol(embedding)
+  coords <- as.double(t(embedding))              # point-major [p0 coords, p1 coords, ...]
   out <- .Call("R_umap_sgd_cpu", coords,
                as.integer(graph$from), as.integer(graph$to), as.double(w),
                as.integer(n), as.integer(ne),
                as.integer(n_epochs), as.integer(n_neg),
                as.double(a), as.double(b),
                as.double(alpha0), as.double(gamma), as.integer(base_seed),
+               as.integer(dim),
                PACKAGE = "ggmlR")
 
-  Y <- matrix(out, n, 2L, byrow = TRUE)          # undo [x,y,...] flattening
+  Y <- matrix(out, n, dim, byrow = TRUE)         # undo the point-major flattening
   rownames(Y) <- rownames(embedding)
   Y
 }
@@ -572,7 +574,8 @@
   t_s0 <- proc.time()[["elapsed"]]
   Y <- NULL
   backend_sgd <- "cpu"
-  if (backend == "vulkan" && sgd_backend == "vulkan") {
+  # the shader is 2-D only; other dimensions take the CPU SGD (any dimension)
+  if (backend == "vulkan" && sgd_backend == "vulkan" && n_components == 2L) {
     Y <- .ggmlr_umap_sgd_gpu(graph, Y0, a = ab[["a"]], b = ab[["b"]],
                              n_epochs = n_epochs)
     if (!is.null(Y)) backend_sgd <- "vulkan"

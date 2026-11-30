@@ -217,7 +217,8 @@ marshal_model.classif_ggml_model <- function(model, inplace = FALSE, ...) {
     inner         = marshal_inner(model, "LearnerClassifGGML"),
     class_names   = model$class_names,
     n_features    = model$n_features,
-    feature_names = model$feature_names
+    feature_names = model$feature_names,
+    tab_factors   = model[["tab_factors"]]
   )
   structure(
     list(marshaled = payload, packages = "ggmlR"),
@@ -234,7 +235,8 @@ unmarshal_model.classif_ggml_model_marshaled <- function(model, inplace = FALSE,
     class_names   = payload$class_names,
     mode          = "classification",
     n_features    = payload$n_features,
-    feature_names = payload$feature_names
+    feature_names = payload$feature_names,
+    tab_factors   = payload[["tab_factors"]]
   )
   out$ag_rebuild_fn <- inner$rebuild_fn   # NULL (not stored) for seq/functional
   class(out) <- c("classif_ggml_model", "ggmlr_tab_model", "list")
@@ -246,7 +248,8 @@ marshal_model.regr_ggml_model <- function(model, inplace = FALSE, ...) {
   payload <- list(
     inner         = marshal_inner(model, "LearnerRegrGGML"),
     n_features    = model$n_features,
-    feature_names = model$feature_names
+    feature_names = model$feature_names,
+    tab_factors   = model[["tab_factors"]]
   )
   structure(
     list(marshaled = payload, packages = "ggmlR"),
@@ -262,7 +265,8 @@ unmarshal_model.regr_ggml_model_marshaled <- function(model, inplace = FALSE, ..
     model         = inner$model,
     mode          = "regression",
     n_features    = payload$n_features,
-    feature_names = payload$feature_names
+    feature_names = payload$feature_names,
+    tab_factors   = payload[["tab_factors"]]
   )
   out$ag_rebuild_fn <- inner$rebuild_fn   # NULL (not stored) for seq/functional
   class(out) <- c("regr_ggml_model", "ggmlr_tab_model", "list")
