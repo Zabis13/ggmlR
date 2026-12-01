@@ -307,13 +307,21 @@ test_that("parsnip mlp: factor predictors train through embeddings", {
 
   # Engine contract (fit_xy: new data reach the engine as they are): an unseen
   # level is coded 0 ("unknown"), warns once and still predicts.
+  # Newer parsnip drops the unseen level itself in prepare_data() (hardhat
+  # warning, value -> NA, which the engine also codes as 0) on both paths.
+  has_relevel <- exists("relevel_from_ptype", asNamespace("parsnip"))
   nd <- data.frame(f = factor("new"), x1 = 0)
-  expect_warning(pu <- predict(fx, nd), "f \\(1\\)")
+  expect_warning(pu <- predict(fx, nd),
+                 if (has_relevel) "Novel level" else "f \\(1\\)")
   expect_true(is.finite(pu$.pred))
 
-  # Formula path: parsnip rebuilds new data with model.frame(xlev = ...) and
-  # refuses the unseen level itself, before the engine runs -- as lm() does.
-  expect_error(predict(f, nd), "new level")
+  # Formula path: older parsnip rebuilds new data with model.frame(xlev = ...)
+  # and refuses the unseen level itself, before the engine runs -- as lm() does.
+  if (has_relevel) {
+    expect_warning(predict(f, nd), "Novel level")
+  } else {
+    expect_error(predict(f, nd), "new level")
+  }
 
   cl <- parsnip::mlp(mode = "classification", hidden_units = 16L, epochs = 60L,
                      learn_rate = 0.01, dropout = 0) |>
@@ -356,8 +364,10 @@ test_that("parsnip mlp: an empty factor level predicts like an unknown one", {
 
   expect_warning(p_new <- predict(fx, data.frame(f = factor("new", levels = lev), x1 = 0)),
                  "f \\(1\\)")
+  # "zzz" is not in the ptype: newer parsnip drops it itself (hardhat warning)
+  has_relevel <- exists("relevel_from_ptype", asNamespace("parsnip"))
   expect_warning(p_unk <- predict(fx, data.frame(f = factor("zzz"), x1 = 0)),
-                 "f \\(1\\)")
+                 if (has_relevel) "Novel level" else "f \\(1\\)")
   p_na  <- predict(fx, data.frame(f = factor(NA, levels = lev), x1 = 0))
   expect_equal(p_new$.pred, p_unk$.pred)
   expect_equal(p_na$.pred, p_unk$.pred)

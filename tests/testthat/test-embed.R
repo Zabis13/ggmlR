@@ -129,9 +129,12 @@ test_that("parsnip: predict(type = 'raw') returns embeddings, names match tidy()
   expect_equal(predict(fx, df, type = "raw", opts = list(layer = 1L)), ef)
 
   # new data go through the same encoding: an unseen level warns and uses row 0
+  # (newer parsnip drops the unseen level itself in prepare_data() -> NA, which
+  # the engine also codes as 0; then the warning is hardhat's, not ours)
+  has_relevel <- exists("relevel_from_ptype", asNamespace("parsnip"))
   nd <- data.frame(f = factor("zzz"), x1 = 0)
   expect_warning(eu <- predict(fx, nd, type = "raw", opts = list(layer = tf)),
-                 "f \\(1\\)")
+                 if (has_relevel) "Novel level" else "f \\(1\\)")
   expect_equal(unname(eu[1, 2:4]), c(0, 0, 0))            # the zero unknown row
 })
 
