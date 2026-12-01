@@ -134,3 +134,52 @@ rec_row <- dequantize_row_q4_0(raw_row, length(row))
 ```
 
 These match the C reference implementations in `ggml-quants.h` exactly.
+
+---
+
+## 7. Quantizing a trained model
+
+The functions above work on arrays. `ggml_quantize_model()` applies a format to
+a trained `ggml_*` model: the weight matrices of its dense layers are stored as
+`"f16"`, `"q8_0"` or `"q4_0"` for `ggml_predict()`. Training stays f32 -- the
+f32 weights are kept, `ggml_quantize_model(model, "f32")` returns to them, and a
+quantized model refuses `ggml_fit()` until it is set back. Biases, embeddings,
+normalization, convolution and recurrent weights stay f32, and so does the
+output layer while `keep_output = TRUE` (the default).
+
+```{r}
+set.seed(1)
+x <- matrix(rnorm(512 * 64), 512, 64)
+y <- matrix(x %*% rnorm(64) / 8, ncol = 1)
+
+model <- ggml_model_sequential() |>
+  ggml_layer_dense(256L, activation = "relu", input_shape = 64L) |>
+  ggml_layer_dense(256L, activation = "relu") |>
+  ggml_layer_dense(1L) |>
+  ggml_compile(optimizer = "adam", loss = "mse", backend = "cpu")
+model <- ggml_fit(model, x, y, epochs = 5L, batch_size = 64L, verbose = 0L)
+
+ref <- ggml_predict(model, x)
+for (type in c("f16", "q8_0", "q4_0")) {
+  q <- ggml_quantize_model(model, type)
+  cat(sprintf("%-5s layers: %-16s rms error / sd: %.4f\n", type,
+              paste(q$compilation$quant_types, collapse = " "),
+              sqrt(mean((ggml_predict(q, x) - ref)^2)) / sd(ref)))
+}
+```
+
+`q8_0` and `q4_0` need a layer's input size to be a multiple of 32; a layer
+where it is not stays f32, with a warning of class `ggmlr_quant_fallback`
+(`model$compilation$quant_types` always shows the type of every dense layer).
+`ggml_save_model()` keeps the choice and `ggml_load_model()` quantizes again
+from the saved f32 weights.
+
+What it buys depends on the width of the network. Measured on the CPU, `q8_0`
+predicted about 2x faster than f32 for MLPs with 256 to 2048 units per layer,
+and gained nothing at 64 units; on Vulkan the gain showed only at the largest
+width (1.7x). `q8_0` was at least as fast as `q4_0` everywhere, with about a
+twentieth of its error, so it is the usual choice; `q4_0` mainly saves memory.
+
+The parsnip engine and the mlr3 learners take the same choice as
+`weight_type` (`set_engine("ggml", weight_type = "q8_0")`,
+`lrn("regr.ggml", weight_type = "q8_0")`), applied after training.

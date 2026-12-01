@@ -203,7 +203,8 @@ cat(sprintf("max |default - f32|: %.2e\n", max(abs(p_def - p_f32))))
 `ggml_ssm_conv()` and `ggml_ssm_scan()` have Vulkan backward shaders, so a
 Mamba block trains entirely on the GPU — for `d_state` 128 or 256 and Mamba-2
 shapes; other shapes compute the backward on the CPU. The backward kernels of
-the RWKV ops and `ggml_gated_linear_attn()` are CPU-only.
+the RWKV ops and `ggml_gated_linear_attn()` run on Vulkan for head size 64 and
+on the CPU otherwise (so does the `ggml_gated_linear_attn()` forward).
 `inst/examples/mamba_train_demo.R` trains a block end to end; the Vulkan
 backward shaders brought it from 21.7 s to 7.7 s.
 

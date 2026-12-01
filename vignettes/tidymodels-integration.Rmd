@@ -86,6 +86,14 @@ The `ggml` engine maps standard parsnip arguments to ggmlR internals:
 | `activation` | `activation` | `"relu"` |
 | `learn_rate` | `learn_rate` | `0.001` |
 
+Engine arguments go to `set_engine("ggml", ...)`: among them `batch_size`,
+`backend`, `seed`, `weight_decay`, `max_grad_norm`, the learning-rate schedule
+(`rate_schedule`, `rate_*`), `embed_dim_max` / `embed_dim` for factor
+predictors (below), and `weight_type` -- `"f16"`, `"q8_0"` or `"q4_0"` stores
+the dense weights in that type for prediction once training is done (training
+stays f32; see `ggml_quantize_model()` and `vignette("quantization")`). It pays
+off for wide networks and is not tunable, since it does not change the fit.
+
 ```{r}
 # Customize architecture
 spec_custom <- mlp(
@@ -170,9 +178,11 @@ levels that have no training rows to a shared "unknown" row (zero-initialised)
 and warns once per `predict()`. Whether a new level gets that far depends on
 the interface:
 
-- `fit()` with a formula: parsnip rebuilds new data with `model.frame()` and
-  stops with "factor ... has new level ..." before the engine runs -- the same
-  as `lm()`.
+- `fit()` with a formula: older parsnip versions rebuild new data with
+  `model.frame()` and stop with "factor ... has new level ..." before the
+  engine runs -- the same as `lm()`. Recent versions check new data against
+  the training columns instead: they warn ("Novel level found in column ...")
+  and pass the level on as `NA`, which the engine treats as unknown.
 - `fit_xy()`: new data reach the engine as they are; the new level becomes
   "unknown".
 - A workflow (formula or recipe): hardhat replaces the new level with `NA`
@@ -269,6 +279,34 @@ generics::glance(eng)              # one-row model summary
 generics::tidy(eng)                # one row per layer
 ```
 
+`predict(type = "raw")` returns layer embeddings instead of predictions -- by
+default the last hidden layer; any other layer by its name in `tidy()` or its
+row number:
+
+```{r}
+emb <- predict(fit_obj, new_data = iris, type = "raw")   # rows x 16
+dim(emb)
+```
+
+### Preprocessing steps
+
+Three `recipes` steps run on ggmlR, fitted on the training rows only:
+`step_ggml_pca()` (principal components, covariance on the GPU),
+`step_ggml_embed()` (an MLP of the predictors trained on the outcome, its last
+hidden layer as new columns; factor predictors allowed) and `step_ggml_umap()`
+(UMAP, new rows placed with the training points fixed).
+
+```{r, eval = identical(Sys.getenv("NOT_CRAN"), "true") && requireNamespace("recipes", quietly = TRUE)}
+library(recipes)
+rec <- recipe(Species ~ ., data = iris) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_ggml_pca(all_numeric_predictors(), num_comp = 2)
+head(bake(prep(rec), new_data = NULL))
+```
+
+They are also `mlr3pipelines` PipeOps: `po("ggml_pca")`, `po("ggml_embed")`,
+`po("ggml_umap")`.
+
 ---
 
 ## 9. Limitations of the engine object
@@ -317,3 +355,6 @@ mind, especially for resampling and tuning on a GPU.
 | Tuning | Yes |
 | Workflows | Yes |
 | `extract_fit_engine()` / `extract_fit_time()` | Yes |
+| Factor predictors (entity embeddings) | Yes |
+| Embeddings (`predict(type = "raw")`) | Yes |
+| ggmlR recipes steps (`step_ggml_pca/embed/umap`) | Yes |

@@ -128,8 +128,27 @@ cat(sprintf("Reloaded model accuracy: %.4f\n", score2$accuracy))
 
 Only the weights are saved, not the optimizer state. On load, every saved
 tensor is checked by name and size against the layer it fills, so a file from
-another architecture stops with the layer named. Files are written in format 3,
-and `ggml_load_model()` refuses a format newer than it knows.
+another architecture stops with the layer named. Files are written in format 4
+(format 3 plus the `ggml_quantize_model()` weight type); `ggml_load_model()`
+reads formats 2 to 4 and refuses a format newer than it knows.
+
+`ggml_copy_weights()` does the same in memory: it copies the trained weights
+of one model into another of the same architecture -- a warm start, the best
+of several runs, or copies to train further apart. Layers are matched in order
+and their types and sizes checked; the target keeps its own compilation.
+
+```{r}
+model3 <- ggml_model_sequential() |>
+  ggml_layer_dense(32L, activation = "relu", input_shape = 4L) |>
+  ggml_layer_batch_norm() |>
+  ggml_layer_dropout(0.3, stochastic = TRUE) |>
+  ggml_layer_dense(16L, activation = "relu") |>
+  ggml_layer_dense(3L,  activation = "softmax") |>
+  ggml_compile(optimizer = "adam", loss = "categorical_crossentropy")
+
+model3 <- ggml_copy_weights(model, model3)
+all.equal(ggml_predict(model3, x_val), ggml_predict(model, x_val))
+```
 
 ### 1.6 Embedding as the first layer
 
@@ -215,10 +234,13 @@ weights, the Adam moments and the graph alive, and you step it yourself.
 `$eval(x, y)` measures without training. Both take batches of exactly
 `batch_size` rows; `$predict(x)` takes any number.
 
-A step normalizes each batch by its own statistics and does not update the
-running ones a sequential batch norm predicts with, so a model with batch norm
-warns when the trainer is created. `$calibrate_bn(x)` sets them from
-representative inputs; call it before predicting, snapshotting or saving.
+A step normalizes each batch by its own statistics and then updates the
+running ones a batch norm predicts with, with the layer's `momentum`
+(`ggml_layer_batch_norm(momentum = 0.1)`, PyTorch convention:
+`running = (1 - momentum) * running + momentum * batch`). After only a few
+steps the estimates are still close to their start (mean 0, variance 1);
+`$calibrate_bn(x)` replaces them by the exact statistics of representative
+inputs, as `ggml_fit()` does after training.
 
 ```{r}
 set.seed(5)
@@ -339,10 +361,13 @@ score_fn <- ggml_evaluate(model_fn, x_val, y_val, batch_size = 16L)
 cat(sprintf("Functional model accuracy: %.4f\n", score_fn$accuracy))
 ```
 
-Normalization in the functional API is per-sample RMS normalization
-(`ggml_layer_rms_norm()`), with no batch statistics. A functional
-`ggml_layer_batch_norm()` is the same layer under an older name, not the
-mean/variance batch norm of the sequential model in 1.2.
+This network uses `ggml_layer_rms_norm()`: per-sample RMS normalization, with
+no batch statistics. `ggml_layer_batch_norm()` is also available in the
+functional API and is the same batch norm as in the sequential model in 1.2:
+batch statistics in training, running statistics (computed after `ggml_fit()`,
+or updated on every `$step()` of `ggml_trainer()`) at inference. Functional
+models saved before ggmlR 0.9.1, when it was RMS normalization, keep that
+behaviour when loaded, with a warning.
 
 ### 2.2 Multi-input model — mtcars regression
 
@@ -506,6 +531,45 @@ x_cross <- ggml_apply(list(dec, ctx_seq), ggml_attention(D, n_heads = 2L))
 shares one set of projections, which is how an encoder block is reused across a
 stack. All heads are computed in one batched pass, so the graph does not grow
 with `n_heads`.
+
+### 2.5 Custom layers, with or without weights
+
+`ggml_layer_custom()` turns a function of ggml operations into a layer. With
+`weights`, the layer owns trainable tensors: `forward` then receives them as a
+third argument, a named list. A weight shape is given in ggml order (`ne[0]`
+first) or as a function of the input shape; `init` sets the starting values
+(a number, `"glorot_uniform"`, `"zeros"`, `"ones"` or a function). The weights
+train, save, load, copy and freeze like those of the built-in layers.
+
+```{r}
+# PReLU: a learned negative slope per feature, starting at 0.25
+layer_prelu <- ggml_layer_custom(
+  name    = "prelu",
+  weights = list(alpha = function(in_shape) in_shape),
+  init    = list(alpha = 0.25),
+  forward = function(ctx, x, w)
+    ggml_sub(ctx, ggml_relu(ctx, x),
+             ggml_mul(ctx, ggml_relu(ctx, ggml_neg(ctx, x)), w$alpha)))
+
+inp_c <- ggml_input(shape = 4L)
+out_c <- inp_c |> ggml_layer_dense(32L) |> layer_prelu(name = "prelu1") |>
+  ggml_layer_dense(3L, activation = "softmax")
+model_c <- ggml_model(inputs = inp_c, outputs = out_c) |>
+  ggml_compile(optimizer = "adam", loss = "categorical_crossentropy",
+               metrics = c("accuracy"))
+model_c <- ggml_fit(model_c, x_tr, y_tr, epochs = 100L, batch_size = 32L,
+                    verbose = 0L)
+cat(sprintf("PReLU model accuracy: %.4f\n",
+            ggml_evaluate(model_c, x_val, y_val, batch_size = 16L)$accuracy))
+```
+
+Without `weights`, `forward` is `function(ctx, x)` -- a custom activation, say.
+Applying one layer function several times shares its weights, as
+`ggml_apply()` does for built-in layers; call `ggml_layer_custom()` again for
+a layer with weights of its own. To freeze a custom layer, name it where it is
+applied (`layer_prelu(name = "prelu1")` above) and pass that name to
+`ggml_freeze_weights()`. `inst/examples/mnist_custom_layers.R` puts such layers
+into a CNN on MNIST.
 
 ---
 
@@ -775,11 +839,12 @@ ag_dtype("f32")
 | Functional DAG | `ggml_input()` → `ggml_model()` | — |
 | Multi-output | `outputs = list(...)`, `loss =` per head | manual |
 | Attention | `ggml_layer_attention()`, `ggml_attention()` | `ag_multihead_attention()` |
+| Custom layer | `ggml_layer_custom()` (optionally with `weights`) | any `ag_*` code |
 | Compile | `ggml_compile()` | manual optimizer |
 | Train | `ggml_fit()` (data or `generator =`), `ggml_trainer()` for your own loop | `with_grad_tape` + `backward` + `opt$step` |
 | Fine-tune | `ggml_freeze_weights()`, `ggml_freeze_bn_stats()` | — |
 | Evaluate | `ggml_evaluate()` | manual loop |
 | Predict | `ggml_predict()` | manual forward |
-| Save / load | `ggml_save_model()` / `ggml_load_model()` | `ag_save_model()` / `ag_load_model()`, `ag_state_dict()` / `ag_load_state_dict()` |
+| Save / load | `ggml_save_model()` / `ggml_load_model()`, `ggml_copy_weights()` |`ag_save_model()` / `ag_load_model()`, `ag_state_dict()` / `ag_load_state_dict()` |
 | Callbacks | `ggml_callback_early_stopping()`, `ggml_schedule_*` | `lr_scheduler_*`, `clip_grad_norm` |
 | Device | automatic | `ag_device()` / `ag_dtype()` |

@@ -174,7 +174,7 @@ console, and the model outputs that depend on that node are not built —
 | Linear algebra | Einsum | Yes | Yes | only `bqc,bchw->bqhw` (a batched matmul); other equations are not mapped |
 | Convolution | Conv | Yes | Yes | 1D / 2D, grouped, depthwise; `auto_pad` SAME_UPPER / SAME_LOWER |
 | Convolution | ConvTranspose | Yes | Yes | 1D / 2D |
-| Pooling | MaxPool, AveragePool | Yes | Yes | `auto_pad` SAME_UPPER / SAME_LOWER |
+| Pooling | MaxPool, AveragePool | Yes | Yes | `auto_pad` SAME_UPPER / SAME_LOWER; `ceil_mode` as in ONNX (extra padding at the end only when needed); asymmetric `pads`; AveragePool `count_include_pad` |
 | Pooling | GlobalAveragePool | Yes | Yes | |
 | Normalization | BatchNormalization, LayerNormalization, GroupNormalization | Yes | Yes | |
 | Normalization | InstanceNormalization, RMSNormalization | Yes | Yes | |

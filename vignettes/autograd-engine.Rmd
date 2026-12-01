@@ -178,6 +178,13 @@ opt <- optimizer_adam(params, lr = 1e-3)
 
 # SGD with momentum
 opt_sgd <- optimizer_sgd(params, lr = 0.05, momentum = 0.9)
+
+# AdamW: decoupled weight decay (also fused on the device, and under
+# ag_capture_step())
+opt_w <- optimizer_adamw(params, lr = 1e-3, weight_decay = 0.01)
+
+# RMSprop, as in A2C / the DQN paper
+opt_r <- optimizer_rmsprop(params, lr = 1e-3, momentum = 0, centered = FALSE)
 ```
 
 ### Training loop
@@ -491,3 +498,78 @@ For multi-GPU or faster single-GPU training see `dp_train()`; a full example
 is in `inst/examples/dp_train_demo.R`.
 
 See also `vignette("data-parallel-training", package = "ggmlR")`.
+
+---
+
+## 13. Recurrent and convolutional layers
+
+`ag_lstm()` / `ag_gru()` and `ag_conv2d_layer()` /
+`ag_conv_transpose2d_layer()` use PyTorch's weight layout and gate order, so
+weights copy one to one. A recurrent layer runs over a list of time steps, each
+`[input_size, batch]`; `layer$cell$forward(x, state)` runs single steps with the
+same weights. A convolution takes images as columns, `[C*H*W, batch]` with W
+fastest.
+
+```{r}
+lstm <- ag_lstm(input_size = 4L, hidden_size = 8L)
+xs   <- lapply(1:5, function(t) ag_tensor(matrix(rnorm(4 * 3), 4, 3)))  # T = 5, B = 3
+r    <- lstm$forward(xs)
+
+conv <- ag_conv2d_layer(1L, 4L, kernel_size = 3L, in_hw = c(8L, 8L))
+conv$out_shape                                     # C, H, W of the output
+y    <- conv$forward(ag_tensor(matrix(runif(64 * 2), 64, 2)))   # two 8x8 images
+```
+
+`ag_conv_transpose2d_layer()` upsamples (decoders); on the GPU convolutions train
+in one graph and can be recorded by `ag_capture_step()`.
+
+---
+
+## 14. From `nn_*` models: `ag_from_nn()` / `nn_from_ag()`
+
+`ag_from_nn()` turns a trained `ggml_model_sequential()` or `ggml_model()`
+(one input, one output) into `ag_*` modules with the weights copied, so it can
+be combined with other `ag_*` modules and trained by the `ag_*` optimizers.
+`nn_from_ag()` goes back from an `ag_sequential` to a sequential model.
+
+```{r}
+m <- ggml_model_sequential() |>
+  ggml_layer_dense(16L, activation = "relu", input_shape = 4L) |>
+  ggml_layer_dense(3L, activation = "softmax")
+m <- ggml_compile(m, optimizer = "adam", loss = "categorical_crossentropy")
+m <- ggml_fit(m, t(x_tr), t(y_tr), epochs = 5L, verbose = 0L)
+
+trunk <- ag_from_nn(m)                       # an ag_sequential with m's weights
+ag_eval(trunk)
+p_ag  <- trunk$forward(ag_tensor(x_vl))$data # [3, 30], same as ggml_predict()
+max(abs(t(p_ag) - ggml_predict(m, t(x_vl))))
+```
+
+---
+
+## 15. Reinforcement learning building blocks
+
+Rollouts are `[T, n_envs]` matrices; terminated and truncated steps are kept
+apart, and a truncated step is bootstrapped from the value of its final
+observation.
+
+```{r}
+T_ <- 6L; E <- 2L
+rewards    <- matrix(1, T_, E)
+values     <- matrix(0.5, T_, E)
+terminated <- matrix(FALSE, T_, E); terminated[4, 1] <- TRUE
+g <- ag_gae(rewards, values, terminated = terminated, last_value = 0.5,
+            gamma = 0.99, lambda = 0.95)
+round(g$advantages, 3)
+```
+
+* **Returns**: `ag_gae()`, `ag_discounted_returns()`, `ag_nstep_targets()`.
+* **Losses**: `ag_huber_loss()` for TD errors, `ag_entropy()` of a categorical
+  policy from its logits, `ag_normal_log_prob()` for Gaussian policies.
+* **Replay**: `ag_replay_buffer()` keeps transitions on the device, uniform or
+  prioritized (`ag_per_sampler()` is the sampler alone), with save / load.
+* **Target networks**: `ag_soft_update(target, source, tau)` (Polyak) and
+  `ag_hard_update()`.
+
+The README section *Reinforcement learning building blocks* shows them together
+in DQN / PPO / DreamerV3-style code.

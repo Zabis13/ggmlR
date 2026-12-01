@@ -51,3 +51,5 @@ ab_split_inputs_*/
 bench_vk_current_ops_*.csv
 tests/testthat/_problems/
 tests/testthat/testthat-problems.rds
+/doc/
+/Meta/

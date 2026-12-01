@@ -82,6 +82,16 @@ Both learners share the same parameter set:
 | `activation` | `"relu"` | Activation function |
 | `dropout` | `0.2` | Dropout rate |
 | `callbacks` | `list()` | ggmlR callback objects |
+| `learning_rate` | `1e-3` | Optimizer learning rate |
+| `max_grad_norm` | `Inf` | Clip gradients by global norm |
+| `weight_decay` | `0` | Weight decay |
+| `n_layers`, `units` | unset, `64L` | Architecture as numbers (`n_layers` hidden layers of `units`); a set `hidden_layers` wins |
+| `patience` | unset | Early stopping after this many epochs without improvement |
+| `lr_schedule` | `"none"` | `"step"`, `"decay_time"`, `"decay_expo"`, `"cyclic"`, `"cosine"`, `"plateau"`; with `rate_decay`, `rate_reduction`, `rate_steps`, `rate_largest`, `rate_step_size` |
+| `seed` | unset | Fixes weight init, dropout masks and shuffling |
+| `embed_dim_max` | `50L` | Factor features: embedding size `min(embed_dim_max, ceiling(levels / 2))` |
+| `embed_dim` | unset | Factor features: embedding size, one number or a vector named by feature |
+| `weight_type` | `"f32"` | Dense weight type for prediction: `"f16"`, `"q8_0"`, `"q4_0"` (see `ggml_quantize_model()`) |
 
 ```{r}
 learner <- lrn("classif.ggml")
@@ -221,8 +231,8 @@ learner$train(tsk("iris"))
 
 ## Observation weights
 
-The classification learner honours task weights. Assign a `weights_learner`
-column to upweight or downweight specific observations:
+Both learners honour task weights. Assign a `weights_learner` column to
+upweight or downweight specific observations:
 
 ```{r}
 d <- data.frame(
@@ -280,12 +290,93 @@ model2 <- ggml_unmarshal_model(blob)
 
 ---
 
+## Factor features
+
+Factor, ordered and character features need no encoding: each becomes an
+entity embedding inside the network, a table of
+`min(embed_dim_max, ceiling(levels / 2))` columns (`embed_dim` sets the size
+directly, as one number or a vector named by feature). Levels not seen in
+training, and `NA`, map to a zero "unknown" row, with a warning.
+
+```{r}
+d <- mtcars
+d$cyl  <- factor(d$cyl)
+d$gear <- factor(d$gear)
+task_f <- as_task_regr(d, target = "mpg")
+
+learner_f <- lrn("regr.ggml", epochs = 50L, hidden_layers = c(32L, 16L),
+                 embed_dim_max = 4L)
+learner_f$train(task_f)
+head(learner_f$predict(task_f)$response)
+```
+
+`embed_dim_max` is tunable; `ggml_search_space(factors = TRUE)` includes it.
+
+---
+
+## Embeddings: `$embed()`
+
+`$embed()` returns the activations of one layer for every row of a task -- by
+default the last hidden layer -- as a matrix to feed another model or a
+plot. Other layers are chosen by name (as in `tidy()`) or row number.
+
+```{r}
+task_i  <- tsk("iris")
+learner_e <- lrn("classif.ggml", hidden_layers = c(32L, 8L), epochs = 50L)
+learner_e$train(task_i)
+emb <- learner_e$embed(task_i)                    # rows x 8
+dim(emb)
+```
+
+---
+
+## Preprocessing PipeOps
+
+With `mlr3pipelines`, three ggmlR PipeOps are fitted on the training rows only
+and applied to new data:
+
+| PipeOp | What it does |
+|---|---|
+| `po("ggml_pca")` | principal components; covariance on the GPU |
+| `po("ggml_embed")` | an MLP of the features trained on the target, its last hidden layer as new columns (factor features allowed) |
+| `po("ggml_umap")` | UMAP; new rows are placed with the training points fixed |
+
+```{r, eval = identical(Sys.getenv("NOT_CRAN"), "true") && requireNamespace("mlr3pipelines", quietly = TRUE)}
+library(mlr3pipelines)
+graph   <- po("ggml_pca", num_comp = 3L) %>>% lrn("classif.ggml", epochs = 30L)
+glrn    <- as_learner(graph)
+glrn$train(tsk("iris"))
+glrn$predict(tsk("iris"))$score(msr("classif.acc"))
+```
+
+The same three are `recipes` steps for tidymodels (`step_ggml_pca()`,
+`step_ggml_embed()`, `step_ggml_umap()`).
+
+---
+
+## Quantized prediction
+
+`weight_type = "f16"`, `"q8_0"` or `"q4_0"` stores the dense weights in that
+type for prediction once training is done (training stays f32; see
+`ggml_quantize_model()` and `vignette("quantization")`). It pays off for wide
+networks -- about 2x faster CPU prediction from 256 units per layer -- and is
+not a tuning parameter, since it does not change the fit. A layer whose input
+size is not a multiple of 32 stays f32, reported once per session.
+
+```{r, eval = FALSE}
+learner_q <- lrn("classif.ggml", hidden_layers = c(512L, 256L),
+                 weight_type = "q8_0")
+```
+
+---
+
 ## Summary
 
 | | `classif.ggml` | `regr.ggml` |
 |---|---|---|
 | Task type | Classification | Regression |
 | Predict types | `response`, `prob` | `response` |
-| Feature types | `numeric` | `numeric` |
-| Properties | `multiclass`, `twoclass`, `weights`, `marshal` | `marshal` |
+| Feature types | `numeric`, `integer`, `logical`, `factor`, `ordered`, `character` | same |
+| Properties | `multiclass`, `twoclass`, `weights`, `marshal` | `weights`, `marshal` |
 | Custom `model_fn` | Yes | Yes |
+| Embeddings (`$embed()`) | Yes | Yes |

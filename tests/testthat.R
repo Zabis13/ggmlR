@@ -115,7 +115,20 @@ heavy <- c(
   "ag-adam-f16-master",
   "adamw-momenta-backend",
   "ag-graph-size",
-  "vk-027-grids"
+  "vk-027-grids",
+  "ag-f16-graph-bwd",
+  "ag-from-nn-functional",
+  "ag-from-nn",
+  "attention-train-devices",
+  "embed",
+  "parsnip-linear",
+  "preproc-embed",
+  "preproc-umap",
+  "tab-features",
+  "tabular-core",
+  "tabular-tuning",
+  "vk-async-transfer",
+  "vk-unary-noncontig"
 )
 
 # Under the valgrind memtest, running the full light suite (~67 files) blows

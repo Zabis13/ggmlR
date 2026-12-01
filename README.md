@@ -708,6 +708,29 @@ out <- ggml_layer_add(list(h1, h2)) |>
 m <- ggml_model(inputs = list(x1, x2), outputs = out)
 ```
 
+### Custom layers with weights
+
+`ggml_layer_custom()` turns a function of ggml operations into a layer. With
+`weights` it owns trainable tensors, passed to `forward` as a named list; they
+train, save, load, copy and freeze like built-in weights. Shapes are in ggml
+order, or a function of the input shape.
+
+```r
+layer_prelu <- ggml_layer_custom(
+  name    = "prelu",
+  weights = list(alpha = function(in_shape) in_shape),   # one slope per feature
+  init    = list(alpha = 0.25),
+  forward = function(ctx, x, w)
+    ggml_sub(ctx, ggml_relu(ctx, x),
+             ggml_mul(ctx, ggml_relu(ctx, ggml_neg(ctx, x)), w$alpha)))
+
+out <- inp |> ggml_layer_dense(64L) |> layer_prelu(name = "prelu1") |>
+  ggml_layer_dense(10L, activation = "softmax")
+```
+
+Applying one layer function several times shares its weights;
+`inst/examples/mnist_custom_layers.R` uses custom layers in a CNN on MNIST.
+
 ### Differences from Keras
 
 | Feature | Keras (Python) | ggmlR |
@@ -1006,8 +1029,10 @@ a sequence (`conv_1d` input `[N, L, C]`) is one column with C fastest:
 Converted: dense, conv_1d, conv_2d, max / global pooling, flatten, reshape,
 embedding (first layer), lstm, gru (as `ag_gru(reset_after = FALSE)`, the
 `nn_*` formula), batch norm (feature vectors and per channel after a
-convolution), layer / RMS norm on feature vectors, dropout; anything else
-(functional models) is an error naming the layer.
+convolution), layer / RMS norm on feature vectors, dropout; anything else is
+an error naming the layer. Functional models (`ggml_model()`) convert too, with
+one input and one output: `add` / `concatenate` merges, and a layer shared with
+`ggml_apply()` stays shared (one set of `ag_*` weights).
 
 The way back is `nn_from_ag()`: an `ag_sequential` becomes a
 `ggml_model_sequential()` model with the weights (and batch-norm statistics)
@@ -1553,7 +1578,7 @@ pred$score(msr("classif.logloss"))
 - **Both ggmlR APIs** — `model_fn` can return a `ggml_sequential_model` or `ggml_functional_model`. The default builder is `ggml_default_mlp()`, an exported MLP builder you can also use directly.
 - **Vulkan GPU** — set `backend = "gpu"` (or leave `"auto"`) and the learner trains and predicts on GPU.
 - **Parallel tuning** — the learners declare `properties = "marshal"` and implement in-memory marshalling (SHA-256-checksummed container), so trained models can be shipped to `future` / `callr` workers without file-system round-trips.
-- **Weighted training** — `classif.ggml` honours `task$weights_learner`, mapping them to `sample_weight` in `ggml_fit()`.
+- **Weighted training** — `classif.ggml` and `regr.ggml` honour `task$weights_learner`, mapping them to `sample_weight` in `ggml_fit()`.
 - **Callbacks for tuning** — pass `ggml_callback_early_stopping()` etc. via the `callbacks` parameter to drive early stopping inside `mlr3` tuning runs.
 - **Custom architectures** — set `learner$model_fn <- function(task, n_features, n_out, pars) { ... }` to build any ggmlR network you like; the learner handles task → matrix conversion, compilation, training, and prediction.
 - **Quantized prediction** — `weight_type = "f16"` / `"q8_0"` / `"q4_0"` quantizes the dense weights after training (see `ggml_quantize_model()`); a layer that has to stay f32 is reported once per session.
@@ -1631,8 +1656,10 @@ predict(fit_reg, new_data = mtcars)
 
 Factor and character predictors become entity embeddings inside the network
 (`set_engine("ggml", embed_dim_max = ...)`, tunable via `ggml_embed_dim_max()`).
-With a formula, parsnip itself refuses factor levels it has not seen (as for
-`lm()`); with `fit_xy()` or a workflow they map to a zero "unknown" row.
+Factor levels not seen in training map to a zero "unknown" row. With a formula,
+older parsnip versions refuse them before the engine runs (as for `lm()`);
+recent ones warn ("Novel level") and pass them on as `NA`, which also maps to
+"unknown". With `fit_xy()` or a workflow they always reach the "unknown" row.
 
 `predict(type = "raw")` returns layer embeddings -- by default the last hidden
 layer; any other layer by its name in `tidy()` or its row number:
@@ -2210,6 +2237,9 @@ Ready-to-run example scripts in `inst/examples/`:
 ```r
 ggml_save_model(model, "my_model.rds")
 model <- ggml_load_model("my_model.rds")
+
+# In memory: trained weights into another model of the same architecture
+model_b <- ggml_copy_weights(model, model_b)
 ```
 
 **File format.** `ggml_save_model()` writes format 4. Format 3 added to format 2 a
