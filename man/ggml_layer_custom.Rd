@@ -63,7 +63,9 @@ as \code{forward(ctx, x)}. With \code{weights}, the layer owns trainable
 tensors and \code{forward} is called as \code{forward(ctx, x, w)}, where
 \code{w} is a named list of the weight tensors. They train with the rest of
 the model and are saved, loaded, copied (\code{\link{ggml_copy_weights}}),
-frozen (\code{\link{ggml_freeze_weights}}, by the layer's name) and counted
+frozen (\code{\link{ggml_freeze_weights}}, by the name given where the layer
+is applied, \code{layer(x, name = "...")}, or by \code{prefix}: without one,
+each application is auto-named from \code{name} plus a counter) and counted
 by \code{tidy()} / \code{glance()} like the weights of built-in layers.
 
 A weight shape is given in ggml order (\code{ne[0]} first, as the ggml

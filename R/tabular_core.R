@@ -130,7 +130,7 @@
   if (any(n_lev < 1L))
     stop("factor predictor(s) ", paste(fac[n_lev < 1L], collapse = ", "),
          " have no levels with training rows", call. = FALSE)
-  dims <- setNames(pmin(spec[["embed_dim_max"]], ceiling(n_lev / 2)), fac)
+  dims <- stats::setNames(pmin(spec[["embed_dim_max"]], ceiling(n_lev / 2)), fac)
   ed <- spec[["embed_dim"]]   # [[ ]]: spec$embed_dim partially matches embed_dim_max
   if (!is.null(ed)) {
     if (!is.numeric(ed) || anyNA(ed) || any(ed < 1))
@@ -148,8 +148,8 @@
     }
   }
   list(num = names(x)[!is_fac], fac = fac, levels = lev,
-       cards = setNames(as.integer(n_lev + 1L), fac),
-       dims  = setNames(as.integer(dims), fac))
+       cards = stats::setNames(as.integer(n_lev + 1L), fac),
+       dims  = stats::setNames(as.integer(dims), fac))
 }
 
 #' Predictors as a double matrix, in the column order of feature_names

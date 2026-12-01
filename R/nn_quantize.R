@@ -82,8 +82,9 @@ nn_stop_if_quantized <- function(model, where) {
 #'   ggml_layer_dense(1L)
 #' model <- ggml_compile(model, optimizer = "adam", loss = "mse",
 #'                       backend = "cpu")
-#' x <- matrix(rnorm(320), 10, 32)
-#' model <- ggml_fit(model, x, matrix(rnorm(10)), epochs = 1L, verbose = 0L)
+#' x <- matrix(rnorm(64 * 32), 64, 32)
+#' model <- ggml_fit(model, x, matrix(rnorm(64)), epochs = 1L, batch_size = 32L,
+#'                   verbose = 0L)
 #' q <- ggml_quantize_model(model, "q8_0")
 #' q$compilation$quant_types
 #' max(abs(ggml_predict(q, x) - ggml_predict(model, x)))
