@@ -260,6 +260,13 @@ make_mlp_ggml <- function() {
 #'   (engine argument, tunable; dials object [ggml_embed_dim_max()]).
 #' @param embed_dim Embedding size given directly: one number for all factor
 #'   predictors, or a vector named by predictor; wins over `embed_dim_max`.
+#' @param weight_type Weight type of the dense layers for prediction:
+#'   `"f32"` (default), `"f16"`, `"q8_0"` or `"q4_0"`; training stays f32
+#'   (see [ggml_quantize_model()]; the output layer stays f32). Pays off on wide
+#'   networks; not tunable, compare the types on one fitted model instead.
+#'   Layers whose input size is not a multiple of 32 stay f32; that is
+#'   reported once per R session (per process under parallel workers), see
+#'   the `ggmlr_quant_fallback` warning class in [ggml_quantize_model()].
 #' @param ... Unused.
 #' @return A fitted `ggmlr_parsnip_model` object.
 #' @keywords internal
@@ -290,6 +297,7 @@ ggmlr_parsnip_fit_classif <- function(x, y,
                                       max_grad_norm = Inf,
                                       embed_dim_max = 50L,
                                       embed_dim = NULL,
+                                      weight_type = "f32",
                                       ...) {
   spec <- .ggmlr_parsnip_spec(environment())
   out <- .ggmlr_tab_fit(x, y, mode = "classification", spec = spec,
@@ -334,6 +342,7 @@ ggmlr_parsnip_fit_regr <- function(x, y,
                                    max_grad_norm = Inf,
                                    embed_dim_max = 50L,
                                    embed_dim = NULL,
+                                   weight_type = "f32",
                                    ...) {
   spec <- .ggmlr_parsnip_spec(environment())
   out <- .ggmlr_tab_fit(x, y, mode = "regression", spec = spec,
@@ -367,7 +376,8 @@ ggmlr_parsnip_fit_regr <- function(x, y,
        rate_decay = e$rate_decay, rate_reduction = e$rate_reduction,
        rate_steps = e$rate_steps, rate_largest = e$rate_largest,
        rate_step_size = e$rate_step_size, max_grad_norm = e$max_grad_norm,
-       embed_dim_max = e$embed_dim_max, embed_dim = e$embed_dim)
+       embed_dim_max = e$embed_dim_max, embed_dim = e$embed_dim,
+       weight_type = e$weight_type)
 }
 
 # ── Predict method ──────────────────────────────────────────────────────────

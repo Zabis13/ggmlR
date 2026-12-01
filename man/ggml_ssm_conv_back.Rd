@@ -24,10 +24,8 @@ given \code{grad}, the gradient of the loss with respect to the convolution's
 output.
 }
 \details{
-Training reaches this automatically through the backward graph -- an
-\code{\link{ggml_ssm_conv}} node is differentiable, unlike the other
-state-space and RWKV ops.  It is exported so the gradient can be checked
-directly against a numeric one.
+Training reaches this automatically through the backward graph. It is
+exported so the gradient can be checked directly against a numeric one.
 }
 \section{Packed result}{
 

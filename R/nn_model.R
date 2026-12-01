@@ -872,8 +872,11 @@ nn_index_vocab <- function(model) {
 # that flattens the distribution, understates the reported loss and weakens the
 # gradient. Training with a cross-entropy loss therefore builds the graph with
 # logits_output = TRUE; inference leaves it FALSE and keeps the probabilities.
+# quant: model$compilation$quant from ggml_quantize_model() -- only
+# ggml_predict() passes it; dense weights listed there are built in that type.
 nn_build_graph <- function(model, batch_size, training = TRUE,
-                           logits_output = FALSE, bn_stats = FALSE) {
+                           logits_output = FALSE, bn_stats = FALSE,
+                           quant = NULL) {
   if (length(model$layers) > 1L)
     for (l in model$layers[-1L]) if (identical(l$type, "embedding"))
       stop("an embedding layer must be the first layer of a sequential model ",
@@ -950,7 +953,8 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
       fan_in <- if (length(layer$input_shape) == 1) layer$input_shape else prod(layer$input_shape)
       units <- layer$config$units
 
-      layer$weights$weight <- ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32,
+      wtype <- quant[[as.character(i)]]$type %||% GGML_TYPE_F32
+      layer$weights$weight <- ggml_new_tensor_2d(ctx_weights, wtype,
                                                   fan_in, units)
       layer$weights$bias <- ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, units)
       ggml_set_name(layer$weights$weight, paste0("dense_", i, "_weight"))
@@ -1103,12 +1107,15 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
     } else if (layer$type == "dense") {
       if (has_weights_data && !is.null(old_layer$weights_data$weight)) {
         # Load from R vectors (save/load path)
-        ggml_backend_tensor_set_data(layer$weights$weight, old_layer$weights_data$weight)
+        nn_set_dense_weight(layer$weights$weight, old_layer$weights_data$weight,
+                            quant[[as.character(i)]])
         ggml_backend_tensor_set_data(layer$weights$bias, old_layer$weights_data$bias)
       } else if (has_trained_weights && !is.null(old_layer$weights$weight)) {
-        # Copy trained weights from tensors
-        weight_data <- ggml_backend_tensor_get_data(old_layer$weights$weight)
-        ggml_backend_tensor_set_data(layer$weights$weight, weight_data)
+        # Copy trained weights from tensors (stored quantized bytes skip the read)
+        q <- quant[[as.character(i)]]
+        weight_data <- if (is.null(q$data))
+          ggml_backend_tensor_get_data(old_layer$weights$weight)
+        nn_set_dense_weight(layer$weights$weight, weight_data, q)
         bias_data <- ggml_backend_tensor_get_data(old_layer$weights$bias)
         ggml_backend_tensor_set_data(layer$weights$bias, bias_data)
       } else {
@@ -1517,6 +1524,7 @@ ggml_fit <- function(model, ...) {
   if (missing(model)) {
     return(do.call(ggml_fit_opt, list(...)))
   }
+  nn_stop_if_quantized(model, "ggml_fit()")
   UseMethod("ggml_fit")
 }
 
@@ -1955,7 +1963,8 @@ ggml_predict.ggml_sequential_model <- function(model, x, batch_size = 32L,
   # Helper: run forward pass for a batch of given size, return prediction matrix
   nn_predict_batch_run <- function(model, x_ggml, bs, ne_datapoint, ne_output,
                                    n_batches, input_shape) {
-    graph_info <- nn_build_graph(model, bs, training = FALSE)
+    graph_info <- nn_build_graph(model, bs, training = FALSE,
+                                 quant = model$compilation$quant)
     graph <- ggml_build_forward_expand(graph_info$ctx_compute, graph_info$outputs)
     nn_apply_matmul_precision(graph, precision)
     sched <- model$compilation$sched
@@ -2045,11 +2054,12 @@ ggml_predict_classes <- function(model, x, batch_size = 32L) {
 # File format written by ggml_save_model() and the newest ggml_load_model()
 # reads. 1 is ggml_save_weights(); 2 added whole models; 3 adds a functional
 # model's ggml_freeze_weights() marks (frozen_nodes), the compiled
-# weight_decay and predict_precision, and batch-norm fixed_stats. Raise it
+# weight_decay and predict_precision, and batch-norm fixed_stats; 4 adds the
+# ggml_quantize_model() choice (weight_type, keep_output). Raise it
 # whenever a field appears that an older reader would drop without noticing:
 # the reader refuses anything newer than this, rather than load it with the
 # field ignored.
-NN_MODEL_FORMAT <- 3L
+NN_MODEL_FORMAT <- 4L
 
 # The weights ggml_save_model() writes for each layer type, by the names the
 # graph builders read them back under. A layer with saved data must have every
@@ -2086,6 +2096,14 @@ NN_SAVED_OPTIONAL <- c("running_mean", "running_var", "b_o")
 #' @return The model, with the tensors attached and no R-vector weights.
 #' @noRd
 nn_store_trained_weights <- function(model, graph_info) {
+  # New weights make stored quantized bytes stale (the fit entry points refuse
+  # a quantized model; this is the backstop).
+  if (!is.null(model$compilation$quant) ||
+      !identical(nn_model_weight_type(model), "f32")) {
+    model$compilation$weight_type <- "f32"
+    model$compilation$quant       <- NULL
+    model$compilation$quant_types <- NULL
+  }
   if (!is.null(graph_info[["layers_built"]])) {
     model$layers <- lapply(graph_info[["layers_built"]], function(l) {
       l$weights_data <- NULL
@@ -2100,11 +2118,17 @@ nn_store_trained_weights <- function(model, graph_info) {
 
 nn_check_saved_weights <- function(tensors, data, type, where) {
   if (length(data) == 0L) return(invisible(NULL))
-  required <- NN_SAVED_WEIGHTS[[type]]
+  # A custom layer names its own weights.
+  custom   <- identical(type, "custom")
+  required <- if (custom) names(tensors) else NN_SAVED_WEIGHTS[[type]]
   missing  <- setdiff(required, names(data))
   if (length(missing))
     stop(where, ": the saved weights lack ", paste(missing, collapse = ", "),
          " -- the file does not match this model", call. = FALSE)
+  extra <- if (custom) setdiff(names(data), names(tensors)) else character(0)
+  if (length(extra))
+    stop(where, ": the file has saved '", extra[1], "', which this layer does ",
+         "not have", call. = FALSE)
   for (nm in intersect(c(required, NN_SAVED_OPTIONAL), names(data))) {
     v <- data[[nm]]
     if (is.null(v)) next
@@ -2522,37 +2546,12 @@ ggml_save_model.ggml_sequential_model <- function(model, path) {
 
   # Strip live ggml tensors; keep only serialisable config + weight values
   layers_clean <- lapply(model$layers, function(l) {
-    wdata <- list()
-    if (l$type %in% c("conv_1d", "conv_2d") && !is.null(l$weights$kernel)) {
-      wdata$kernel <- ggml_backend_tensor_get_data(l$weights$kernel)
-      wdata$bias   <- ggml_backend_tensor_get_data(l$weights$bias)
-    } else if (l$type == "dense" && !is.null(l$weights$weight)) {
-      wdata$weight <- ggml_backend_tensor_get_data(l$weights$weight)
-      wdata$bias   <- ggml_backend_tensor_get_data(l$weights$bias)
-    } else if (nn_is_norm_type(l$type) &&
-               !is.null(l$weights$gamma)) {
-      wdata$gamma <- ggml_backend_tensor_get_data(l$weights$gamma)
-      wdata$beta  <- ggml_backend_tensor_get_data(l$weights$beta)
-      # Running estimates are part of the model: without them a reloaded model
-      # would normalize inference batches with the (0, 1) identity transform.
-      if (!is.null(l$weights$running_mean)) {
-        wdata$running_mean <- ggml_backend_tensor_get_data(l$weights$running_mean)
-        wdata$running_var  <- ggml_backend_tensor_get_data(l$weights$running_var)
-      }
-    } else if (l$type == "lstm" && !is.null(l$weights$W_gates)) {
-      wdata$W_gates <- ggml_backend_tensor_get_data(l$weights$W_gates)
-      wdata$U_gates <- ggml_backend_tensor_get_data(l$weights$U_gates)
-      wdata$b_gates <- ggml_backend_tensor_get_data(l$weights$b_gates)
-    } else if (l$type == "gru" && !is.null(l$weights$W_zh)) {
-      wdata$W_zh <- ggml_backend_tensor_get_data(l$weights$W_zh)
-      wdata$U_zh <- ggml_backend_tensor_get_data(l$weights$U_zh)
-      wdata$b_zh <- ggml_backend_tensor_get_data(l$weights$b_zh)
-      wdata$W_n  <- ggml_backend_tensor_get_data(l$weights$W_n)
-      wdata$U_n  <- ggml_backend_tensor_get_data(l$weights$U_n)
-      wdata$b_n  <- ggml_backend_tensor_get_data(l$weights$b_n)
-    } else if (l$type == "embedding" && !is.null(l$weights$weight)) {
-      wdata$weight <- ggml_backend_tensor_get_data(l$weights$weight)
-    }
+    # Live tensors after a fit; the R vectors of a loaded (or
+    # ggml_copy_weights()) model that has not been fitted since -- those used
+    # to be dropped, and the file saved without weights. Batch-norm running
+    # estimates come along: without them a reloaded model would normalize
+    # inference batches with the (0, 1) identity transform.
+    wdata <- nn_layer_weight_values(l$weights, l$weights_data, l$type)
     list(type        = l$type,
          name        = l$name,
          trainable   = l$trainable,
@@ -2573,7 +2572,9 @@ ggml_save_model.ggml_sequential_model <- function(model, path) {
       metrics   = model$compilation$metrics,
       weight_decay = model$compilation$weight_decay,
       max_grad_norm = model$compilation$max_grad_norm,
-      predict_precision = model$compilation$predict_precision
+      predict_precision = model$compilation$predict_precision,
+      weight_type = nn_model_weight_type(model),
+      keep_output = model$compilation$keep_output %||% TRUE
     ),
     version = NN_MODEL_FORMAT
   ), path)
@@ -2622,7 +2623,9 @@ ggml_save_model.ggml_functional_model <- function(model, path) {
       loss_weights = model$compilation$loss_weights,
       weight_decay = model$compilation$weight_decay,
       max_grad_norm = model$compilation$max_grad_norm,
-      predict_precision = model$compilation$predict_precision
+      predict_precision = model$compilation$predict_precision,
+      weight_type = nn_model_weight_type(model),
+      keep_output = model$compilation$keep_output %||% TRUE
     ),
     node_weights_data = nw_data,
     # ggml_freeze_weights() keeps its marks here, keyed by node id, not on the
@@ -2713,7 +2716,7 @@ ggml_load_model <- function(path, backend = "auto") {
       max_grad_norm = data$compilation$max_grad_norm,
       predict_precision = data$compilation$predict_precision %||% "default"
     )
-    return(invisible(model))
+    return(invisible(nn_restore_quant(model, data$compilation)))
 
   } else if (data$model_class == "ggml_functional_model") {
     model <- ggml_model(inputs = data$inputs, outputs = data$outputs)
@@ -2761,7 +2764,7 @@ ggml_load_model <- function(path, backend = "auto") {
         "model to get real batch normalization."), path, length(legacy)),
         call. = FALSE)
     }
-    return(invisible(model))
+    return(invisible(nn_restore_quant(model, data$compilation)))
   } else {
     stop("Unknown model class in saved file: ", data$model_class)
   }

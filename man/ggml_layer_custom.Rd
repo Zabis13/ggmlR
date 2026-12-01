@@ -4,12 +4,20 @@
 \alias{ggml_layer_custom}
 \title{Define a Custom Layer From an R Function}
 \usage{
-ggml_layer_custom(forward, name = NULL, output_shape = NULL)
+ggml_layer_custom(
+  forward,
+  name = NULL,
+  output_shape = NULL,
+  weights = NULL,
+  init = NULL,
+  trainable = TRUE
+)
 }
 \arguments{
-\item{forward}{A function of \code{(ctx, x)} returning a ggml tensor, where
-\code{ctx} is the compute context and \code{x} the parent tensor.  All
-ggml operations take \code{ctx} as their first argument.}
+\item{forward}{A function of \code{(ctx, x)}, or \code{(ctx, x, w)} when
+the layer has \code{weights}, returning a ggml tensor, where \code{ctx} is
+the compute context and \code{x} the parent tensor.  All ggml operations
+take \code{ctx} as their first argument.}
 
 \item{name}{Optional character name for the layer.  Used as the base for
 auto-generated node names.}
@@ -18,6 +26,18 @@ auto-generated node names.}
 \code{NULL}, meaning the layer preserves its input shape (correct for
 element-wise layers such as custom activations).  Supply an integer vector
 when \code{forward} changes the shape, or a function of the input shape.}
+
+\item{weights}{Optional named list of weight shapes: each an integer vector
+(ggml order) or a function of the input shape returning one. See Weights.}
+
+\item{init}{Optional named list, one entry per weight to initialize other
+than by default: a number (every element), a numeric vector of the full
+size, \code{"glorot_uniform"}, \code{"zeros"}, \code{"ones"}, or a function
+of the shape returning the values. By default a weight of two or more
+dimensions is \code{"glorot_uniform"} (\code{ne[0]} as fan-in), a vector
+\code{"zeros"}. Random values follow the model's initialization seed.}
+
+\item{trainable}{Logical; \code{FALSE} keeps the weights fixed in training.}
 }
 \value{
 A layer function of \code{(x, name = NULL)} that appends a custom
@@ -38,10 +58,25 @@ custom layer automatically — as long as every operation used inside
 }
 \section{Weights}{
 
-Custom layers are stateless: \code{forward} maps activations to activations
-and owns no trainable parameters.  Put learnable weights in a neighbouring
-\code{ggml_layer_dense()}, or use the autograd API (\code{ag_*}) when a layer
-needs its own parameters.
+Without \code{weights} the layer is stateless and \code{forward} is called
+as \code{forward(ctx, x)}. With \code{weights}, the layer owns trainable
+tensors and \code{forward} is called as \code{forward(ctx, x, w)}, where
+\code{w} is a named list of the weight tensors. They train with the rest of
+the model and are saved, loaded, copied (\code{\link{ggml_copy_weights}}),
+frozen (\code{\link{ggml_freeze_weights}}, by the layer's name) and counted
+by \code{tidy()} / \code{glance()} like the weights of built-in layers.
+
+A weight shape is given in ggml order (\code{ne[0]} first, as the ggml
+operations in \code{forward} see it), 1 to 4 sizes, or as a function of the
+input shape -- the same R-order shape, without the batch, that a function
+\code{output_shape} receives. For a flat input of \code{n} features the two
+orders agree; for a sequence \code{c(seq_len, d)} the tensor is
+\code{[d, seq_len, batch]}.
+
+The layer function returned here is one layer: applying it several times
+shares its weights, as \code{\link{ggml_apply}} does for built-in layers;
+call \code{ggml_layer_custom()} again for a layer with weights of its own.
+A shared layer must get weights of the same shape at every application.
 }
 
 \examples{
@@ -58,5 +93,17 @@ out <- inp |>
   layer_mish() |>
   ggml_layer_dense(2L, activation = "softmax")
 model <- ggml_model(inputs = inp, outputs = out)
+
+# PReLU: a learned slope per feature, starting at 0.25
+layer_prelu <- ggml_layer_custom(
+  name    = "prelu",
+  weights = list(alpha = function(in_shape) in_shape),
+  init    = list(alpha = 0.25),
+  forward = function(ctx, x, w)
+    ggml_sub(ctx, ggml_relu(ctx, x),
+             ggml_mul(ctx, ggml_relu(ctx, ggml_neg(ctx, x)), w$alpha))
+)
+out2  <- inp |> ggml_layer_dense(16L) |> layer_prelu() |> ggml_layer_dense(1L)
+model2 <- ggml_model(inputs = inp, outputs = out2)
 }
 }

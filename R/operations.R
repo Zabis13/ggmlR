@@ -4688,9 +4688,9 @@ ggml_get_next_tensor <- function(ctx, tensor) {
 #' \code{n_t} is the number of tokens per sequence and \code{n_s} the number of
 #' sequences.  All tensors are F32.
 #'
-#' @section Inference only:
-#' \code{GGML_OP_SSM_CONV} has no backward pass in ggml, so a graph containing
-#' it cannot be trained -- see \code{\link{ggml_ssm_scan}}.
+#' @section Training:
+#' Differentiable: the backward graph reaches \code{\link{ggml_ssm_conv_back}},
+#' on the CPU and Vulkan.
 #'
 #' @param ctx GGML context
 #' @param sx Input with carried context, \code{[d_conv - 1 + n_t, d_inner, n_s]}
@@ -4709,10 +4709,8 @@ ggml_ssm_conv <- function(ctx, sx, c) {
 #' given \code{grad}, the gradient of the loss with respect to the convolution's
 #' output.
 #'
-#' Training reaches this automatically through the backward graph -- an
-#' \code{\link{ggml_ssm_conv}} node is differentiable, unlike the other
-#' state-space and RWKV ops.  It is exported so the gradient can be checked
-#' directly against a numeric one.
+#' Training reaches this automatically through the backward graph. It is
+#' exported so the gradient can be checked directly against a numeric one.
 #'
 #' @section Packed result:
 #' Both gradients come back in one flat tensor, \code{[d_sx | d_c]}: the first
@@ -4799,10 +4797,11 @@ ggml_ssm_scan_back <- function(ctx, s, x, dt, A, B, C, ids, grad) {
 #' view either half rather than computing the offsets by hand -- getting them
 #' wrong silently reads the state as output.
 #'
-#' @section Inference only:
-#' \code{GGML_OP_SSM_SCAN} has no backward pass in ggml.  A graph containing it
-#' runs forward on CPU and Vulkan, but cannot be trained: \code{ggml_fit()} and
-#' the autograd engine will not produce gradients for it.
+#' @section Training:
+#' Differentiable with \code{K = 1}: the backward graph reaches
+#' \code{\link{ggml_ssm_scan_back}}, on the CPU and Vulkan. \code{K > 1} is for
+#' inference only -- the snapshots serve rollback, and a backward over them
+#' stops with an error.
 #'
 #' @param ctx GGML context
 #' @param s Initial states, \code{[d_state, head_dim, n_head, n_seqs_total]}
@@ -4950,8 +4949,10 @@ ggml_gated_delta_net <- function(ctx, q, k, v, g, beta, state, K = 1L) {
 #' \code{S * n_seqs}.  \code{\link{ggml_rwkv_output}} and
 #' \code{\link{ggml_rwkv_state}} view either half.
 #'
-#' @section Inference only:
-#' \code{GGML_OP_RWKV_WKV6} has no backward pass in ggml.
+#' @section Training:
+#' Differentiable: the backward graph reaches \code{\link{ggml_rwkv_wkv6_back}}.
+#' The forward runs on the CPU and Vulkan; the backward runs on Vulkan for head
+#' size \code{S = 64}, otherwise on the CPU.
 #'
 #' @param ctx GGML context
 #' @param k Keys, \code{[S, H, n_tokens]}
@@ -4984,8 +4985,10 @@ ggml_rwkv_wkv6 <- function(ctx, k, v, r, tf, td, state) {
 #' \code{n_tokens} counts the tokens of \emph{all} sequences together, so it
 #' must be a multiple of \code{n_seqs}.
 #'
-#' @section Inference only:
-#' \code{GGML_OP_RWKV_WKV7} has no backward pass in ggml.
+#' @section Training:
+#' Differentiable: the backward graph reaches \code{\link{ggml_rwkv_wkv7_back}}.
+#' The forward runs on the CPU and Vulkan; the backward runs on Vulkan for head
+#' size \code{S = 64}, otherwise on the CPU.
 #'
 #' @param ctx GGML context
 #' @param r Receptance, \code{[S, H, n_tokens]}
@@ -5018,10 +5021,10 @@ ggml_rwkv_wkv7 <- function(ctx, r, w, k, v, a, b, state) {
 #' \code{n_tokens} counts the tokens of \emph{all} sequences together, so it
 #' must be a multiple of \code{n_seqs}.
 #'
-#' @section Backend support:
-#' CPU only.  Unlike the RWKV and SSM ops, \code{GGML_OP_GATED_LINEAR_ATTN} has
-#' no Vulkan shader, so a graph containing it falls back to the CPU for this
-#' node.  It has no backward pass either, so it is inference-only.
+#' @section Training:
+#' Differentiable: the backward graph reaches
+#' \code{\link{ggml_gated_linear_attn_back}}. Forward and backward run on
+#' Vulkan for head size \code{S = 64}, otherwise on the CPU.
 #'
 #' @param ctx GGML context
 #' @param k Keys, \code{[S, H, n_tokens]}

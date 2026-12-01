@@ -6,6 +6,10 @@
 * `tidy()` / `glance()` now describe functional networks (factor models, custom `model_fn`) node by node; they used to return an empty table and 0 parameters. Shared layers are counted once.
 * `ggml_embed()` returns a layer's activations (embeddings) of a trained model; also parsnip `predict(type = "raw")` and mlr3 `$embed()`.
 * Preprocessing steps `step_ggml_pca()`, `step_ggml_embed()`, `step_ggml_umap()` (recipes) and PipeOps `ggml_pca` / `ggml_embed` / `ggml_umap` (mlr3pipelines).
+* `ggml_quantize_model()` stores dense-layer weights as f16, q8_0 or q4_0 for prediction (training stays f32); also the `weight_type` argument of `mlp(engine = "ggml")` and the mlr3 learners.
+* Layers whose input size is not a multiple of 32 stay f32 under q8_0 / q4_0, with a warning of class `ggmlr_quant_fallback`; parsnip and mlr3 show it once per session.
+* `ggml_copy_weights()` copies trained weights between two models of the same architecture, in memory.
+* `ggml_layer_custom()` layers can own trainable weights (`weights`, `init`, `trainable`); they train, save, load, copy, freeze and show in `tidy()` like built-in layers, and are shared when the layer is applied more than once.
 
 # ggmlR 0.9.1
 

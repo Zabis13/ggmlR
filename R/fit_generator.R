@@ -529,6 +529,7 @@ ggml_fit_generator <- function(model, generator, steps_per_epoch = NULL,
                                calibration_generator = NULL,
                                calibration_steps = NULL,
                                verbose = 1, callbacks = list()) {
+  nn_stop_if_quantized(model, "ggml_fit_generator()")
   if (!inherits(model, "ggml_sequential_model")) {
     stop("ggml_fit_generator() currently supports sequential models; the ",
          "functional API is a later step.", call. = FALSE)

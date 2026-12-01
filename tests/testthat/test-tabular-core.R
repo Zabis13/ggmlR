@@ -189,3 +189,52 @@ test_that("parsnip and mlr3 give the same model for the same settings", {
   expect_equal(unname(as.matrix(pp)), unname(lp[, c("no", "yes")]),
                tolerance = 1e-5)
 })
+
+test_that("weight_type: quantized after fit, once, in the core", {
+  d <- tab_data()
+  spec <- list(hidden_layers = c(64L, 64L), epochs = 5L, dropout = 0, seed = 1L,
+               backend = "cpu")
+  r32 <- ggmlR:::.ggmlr_tab_fit(d$x, d$yr, "regression", spec = spec)
+  expect_identical(nn_model_weight_type(r32$model), "f32")
+
+  # 3 inputs: the first layer cannot take a 32-block type and stays f32. The
+  # engine says so once per session; the flag is reset so test order is moot.
+  .ggmlr_state$tab_quant_fallback_warned <- NULL
+  on.exit(.ggmlr_state$tab_quant_fallback_warned <- NULL, add = TRUE)
+  expect_warning(
+    rq <- ggmlR:::.ggmlr_tab_fit(d$x, d$yr, "regression",
+                                 spec = c(spec, weight_type = "q8_0")),
+    "1 dense layer\\(s\\) stay f32.*multiple of 32.*once per session")
+  expect_no_warning(rq4 <- ggmlR:::.ggmlr_tab_fit(d$x, d$yr, "regression",
+                                                  spec = c(spec, weight_type = "q4_0")))
+  # silent, but the decision is still recorded
+  expect_identical(unname(rq4$model$compilation$quant_types), c("f32", "q4_0", "f32"))
+  # only the fallback class is muffled: any other warning reaches the user
+  local({                                   # the mock ends with this block
+    local_mocked_bindings(ggml_quantize_model = function(model, type, ...) {
+      warning("unrelated warning")
+      model
+    })
+    expect_warning(ggmlR:::.ggmlr_tab_quantize(r32$model, "q8_0"), "unrelated warning")
+  })
+  # a direct call warns every time
+  expect_warning(ggml_quantize_model(r32$model, "q8_0"), "layer 1 \\(input size 3\\)")
+  expect_warning(ggml_quantize_model(r32$model, "q8_0"), "layer 1 \\(input size 3\\)")
+  expect_identical(unname(rq$model$compilation$quant_types), c("f32", "q8_0", "f32"))
+  p32 <- ggmlR:::.ggmlr_tab_predict(r32, d$x)
+  pq  <- ggmlR:::.ggmlr_tab_predict(rq, d$x)
+  expect_lt(sqrt(mean((pq - p32)^2)) / sd(p32), 0.03)   # same seed, same fit
+
+  r16 <- ggmlR:::.ggmlr_tab_fit(d$x, d$yr, "regression",
+                                spec = c(spec, weight_type = "f16"))
+  expect_identical(unname(r16$model$compilation$quant_types), c("f16", "f16", "f32"))
+
+  expect_error(ggmlR:::.ggmlr_tab_fit(d$x, d$yr, "regression",
+                                      spec = c(spec, weight_type = "q4_k")),
+               "'weight_type' must be one of")
+  agf <- function(task, n_features, n_out, pars) ag_sequential(ag_linear(n_features, n_out))
+  expect_error(ggmlR:::.ggmlr_tab_fit(d$x, d$yr, "regression", model_fn = agf,
+                                      spec = list(epochs = 1L, backend = "cpu",
+                                                  weight_type = "f16")),
+               "weight_type = \"f16\" is not supported by the autograd")
+})

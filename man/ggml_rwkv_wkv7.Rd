@@ -43,9 +43,11 @@ elements.  All must be contiguous.  The result is
 must be a multiple of \code{n_seqs}.
 }
 
-\section{Inference only}{
+\section{Training}{
 
-\code{GGML_OP_RWKV_WKV7} has no backward pass in ggml.
+Differentiable: the backward graph reaches \code{\link{ggml_rwkv_wkv7_back}}.
+The forward runs on the CPU and Vulkan; the backward runs on Vulkan for head
+size \code{S = 64}, otherwise on the CPU.
 }
 
 \seealso{

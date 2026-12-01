@@ -31,10 +31,10 @@ what makes the op resumable across chunks.
 sequences.  All tensors are F32.
 }
 
-\section{Inference only}{
+\section{Training}{
 
-\code{GGML_OP_SSM_CONV} has no backward pass in ggml, so a graph containing
-it cannot be trained -- see \code{\link{ggml_ssm_scan}}.
+Differentiable: the backward graph reaches \code{\link{ggml_ssm_conv_back}},
+on the CPU and Vulkan.
 }
 
 \seealso{

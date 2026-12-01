@@ -883,20 +883,47 @@ ggml_layer_concatenate <- function(tensors, axis = 0L, name = NULL) {
 #' \code{forward} implements a backward pass.
 #'
 #' @section Weights:
-#' Custom layers are stateless: \code{forward} maps activations to activations
-#' and owns no trainable parameters.  Put learnable weights in a neighbouring
-#' \code{ggml_layer_dense()}, or use the autograd API (\code{ag_*}) when a layer
-#' needs its own parameters.
+#' Without \code{weights} the layer is stateless and \code{forward} is called
+#' as \code{forward(ctx, x)}. With \code{weights}, the layer owns trainable
+#' tensors and \code{forward} is called as \code{forward(ctx, x, w)}, where
+#' \code{w} is a named list of the weight tensors. They train with the rest of
+#' the model and are saved, loaded, copied (\code{\link{ggml_copy_weights}}),
+#' frozen (\code{\link{ggml_freeze_weights}}, by the name given where the layer
+#' is applied, \code{layer(x, name = "...")}, or by \code{prefix}: without one,
+#' each application is auto-named from \code{name} plus a counter) and counted
+#' by \code{tidy()} / \code{glance()} like the weights of built-in layers.
 #'
-#' @param forward A function of \code{(ctx, x)} returning a ggml tensor, where
-#'   \code{ctx} is the compute context and \code{x} the parent tensor.  All
-#'   ggml operations take \code{ctx} as their first argument.
+#' A weight shape is given in ggml order (\code{ne[0]} first, as the ggml
+#' operations in \code{forward} see it), 1 to 4 sizes, or as a function of the
+#' input shape -- the same R-order shape, without the batch, that a function
+#' \code{output_shape} receives. For a flat input of \code{n} features the two
+#' orders agree; for a sequence \code{c(seq_len, d)} the tensor is
+#' \code{[d, seq_len, batch]}.
+#'
+#' The layer function returned here is one layer: applying it several times
+#' shares its weights, as \code{\link{ggml_apply}} does for built-in layers;
+#' call \code{ggml_layer_custom()} again for a layer with weights of its own.
+#' A shared layer must get weights of the same shape at every application.
+#'
+#' @param forward A function of \code{(ctx, x)}, or \code{(ctx, x, w)} when
+#'   the layer has \code{weights}, returning a ggml tensor, where \code{ctx} is
+#'   the compute context and \code{x} the parent tensor.  All ggml operations
+#'   take \code{ctx} as their first argument.
 #' @param name Optional character name for the layer.  Used as the base for
 #'   auto-generated node names.
 #' @param output_shape Output shape excluding the batch dimension.  Defaults to
 #'   \code{NULL}, meaning the layer preserves its input shape (correct for
 #'   element-wise layers such as custom activations).  Supply an integer vector
 #'   when \code{forward} changes the shape, or a function of the input shape.
+#' @param weights Optional named list of weight shapes: each an integer vector
+#'   (ggml order) or a function of the input shape returning one. See Weights.
+#' @param init Optional named list, one entry per weight to initialize other
+#'   than by default: a number (every element), a numeric vector of the full
+#'   size, \code{"glorot_uniform"}, \code{"zeros"}, \code{"ones"}, or a function
+#'   of the shape returning the values. By default a weight of two or more
+#'   dimensions is \code{"glorot_uniform"} (\code{ne[0]} as fan-in), a vector
+#'   \code{"zeros"}. Random values follow the model's initialization seed.
+#' @param trainable Logical; \code{FALSE} keeps the weights fixed in training.
 #' @return A layer function of \code{(x, name = NULL)} that appends a custom
 #'   node to the graph and returns the new \code{ggml_tensor_node}.
 #' @export
@@ -914,8 +941,22 @@ ggml_layer_concatenate <- function(tensors, axis = 0L, name = NULL) {
 #'   layer_mish() |>
 #'   ggml_layer_dense(2L, activation = "softmax")
 #' model <- ggml_model(inputs = inp, outputs = out)
+#'
+#' # PReLU: a learned slope per feature, starting at 0.25
+#' layer_prelu <- ggml_layer_custom(
+#'   name    = "prelu",
+#'   weights = list(alpha = function(in_shape) in_shape),
+#'   init    = list(alpha = 0.25),
+#'   forward = function(ctx, x, w)
+#'     ggml_sub(ctx, ggml_relu(ctx, x),
+#'              ggml_mul(ctx, ggml_relu(ctx, ggml_neg(ctx, x)), w$alpha))
+#' )
+#' out2  <- inp |> ggml_layer_dense(16L) |> layer_prelu() |> ggml_layer_dense(1L)
+#' model2 <- ggml_model(inputs = inp, outputs = out2)
 #' }
-ggml_layer_custom <- function(forward, name = NULL, output_shape = NULL) {
+ggml_layer_custom <- function(forward, name = NULL, output_shape = NULL,
+                              weights = NULL, init = NULL, trainable = TRUE) {
+  has_w <- length(weights) > 0L
   if (!is.function(forward)) {
     stop("'forward' must be a function of (ctx, x) returning a ggml tensor.")
   }
@@ -924,13 +965,22 @@ ggml_layer_custom <- function(forward, name = NULL, output_shape = NULL) {
          "Every ggml operation takes the context as its first argument, ",
          "e.g. forward = function(ctx, x) ggml_relu(ctx, x).")
   }
+  if (has_w && length(formals(forward)) < 3L && !"..." %in% names(formals(forward))) {
+    stop("'forward' of a layer with weights must accept three arguments: ",
+         "(ctx, x, w), w being the named list of weight tensors.", call. = FALSE)
+  }
   if (!is.null(output_shape) &&
       !is.function(output_shape) && !is.numeric(output_shape)) {
     stop("'output_shape' must be NULL, an integer vector, or a function ",
          "of the input shape.")
   }
+  nn_check_custom_weights(weights, init)
+  if (!is.logical(trainable) || length(trainable) != 1L || is.na(trainable))
+    stop("'trainable' must be TRUE or FALSE.", call. = FALSE)
 
   base_name <- if (is.null(name)) "custom" else name
+  # One layer, one set of weights: every application shares them.
+  layer_id  <- nn_next_layer_id()
 
   # The returned layer function is what the user pipes into.
   function(x, name = NULL) {
@@ -944,16 +994,103 @@ ggml_layer_custom <- function(forward, name = NULL, output_shape = NULL) {
       list(
         id        = nn_next_node_id(),
         node_type = "custom",
+        layer_id  = layer_id,
+        trainable = trainable,
         config    = list(
           name         = node_name,
           forward      = forward,
-          output_shape = output_shape
+          output_shape = output_shape,
+          weights      = weights,
+          init         = init
         ),
         parents = list(x)
       ),
       class = "ggml_tensor_node"
     )
   }
+}
+
+NN_CUSTOM_INITS <- c("glorot_uniform", "zeros", "ones")
+
+nn_check_custom_weights <- function(weights, init) {
+  if (is.null(weights)) {
+    if (length(init))
+      stop("'init' is given but the layer has no 'weights'.", call. = FALSE)
+    return(invisible(NULL))
+  }
+  nms <- names(weights)
+  if (!is.list(weights) || is.null(nms) || any(!nzchar(nms)) || anyDuplicated(nms))
+    stop("'weights' must be a list with a unique name for every weight, e.g. ",
+         "list(alpha = 16L, W = c(16L, 8L)).", call. = FALSE)
+  for (nm in nms) {
+    s <- weights[[nm]]
+    if (!is.function(s) && !(is.numeric(s) && length(s) >= 1L))
+      stop("weight '", nm, "': give a shape (integer vector) or a function of ",
+           "the input shape.", call. = FALSE)
+  }
+  if (is.null(init)) return(invisible(NULL))
+  if (!is.list(init) || is.null(names(init)) || any(!names(init) %in% nms))
+    stop("'init' must be a list named by weights of the layer (",
+         paste(nms, collapse = ", "), ").", call. = FALSE)
+  for (nm in names(init)) {
+    v <- init[[nm]]
+    ok <- is.function(v) || (is.numeric(v) && length(v) >= 1L && !anyNA(v)) ||
+          (is.character(v) && length(v) == 1L && v %in% NN_CUSTOM_INITS)
+    if (!ok)
+      stop("init of '", nm, "' must be a number, a numeric vector, one of ",
+           paste0('"', NN_CUSTOM_INITS, '"', collapse = ", "),
+           ", or a function of the shape.", call. = FALSE)
+  }
+  invisible(NULL)
+}
+
+# The weight shapes (ggml order) of a custom node for its input shape (R
+# order, no batch). Shared by the weight count, the builder and the
+# initialisation, so the three cannot disagree.
+nn_custom_weight_shapes <- function(node, in_shape) {
+  spec <- node$config$weights
+  if (!length(spec)) return(list())
+  out <- list()
+  for (nm in names(spec)) {
+    s <- spec[[nm]]
+    if (is.function(s)) s <- s(in_shape)
+    s <- suppressWarnings(as.integer(s))
+    if (!length(s) || length(s) > 4L || anyNA(s) || any(s < 1L))
+      stop(sprintf("custom layer '%s': weight '%s' needs 1 to 4 positive sizes, got (%s)",
+                   node$config$name, nm, paste(s, collapse = ", ")), call. = FALSE)
+    out[[nm]] <- s
+  }
+  out
+}
+
+nn_custom_new_weight <- function(ctx, shape) {
+  switch(length(shape),
+    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, shape[1]),
+    ggml_new_tensor_2d(ctx, GGML_TYPE_F32, shape[1], shape[2]),
+    ggml_new_tensor_3d(ctx, GGML_TYPE_F32, shape[1], shape[2], shape[3]),
+    ggml_new_tensor_4d(ctx, GGML_TYPE_F32, shape[1], shape[2], shape[3], shape[4]))
+}
+
+# Initial values of one custom weight, under the model's init seed.
+nn_custom_init_values <- function(node, nm, shape) {
+  n    <- prod(shape)
+  init <- node$config$init[[nm]]
+  if (is.null(init)) init <- if (length(shape) >= 2L) "glorot_uniform" else "zeros"
+  v <- if (is.function(init)) {
+    init(shape)
+  } else if (is.character(init)) {
+    switch(init,
+      glorot_uniform = {
+        lim <- sqrt(6 / (shape[1] + prod(shape[-1])))
+        stats::runif(n, -lim, lim)
+      },
+      zeros = rep(0, n),
+      ones  = rep(1, n))
+  } else init
+  if (!is.numeric(v) || anyNA(v) || !length(v) %in% c(1L, n))
+    stop(sprintf("custom layer '%s': init of '%s' gave %d value(s), the weight has %d",
+                 node$config$name, nm, length(v), n), call. = FALSE)
+  rep_len(as.numeric(v), n)
 }
 
 # ============================================================================
@@ -1123,7 +1260,7 @@ nn_dense_fan_in <- function(node, psh) {
 # broom methods, so a shared layer is counted once there.
 .nn_shareable_node_types <- c("dense", "batch_norm", "rms_norm", "layer_norm",
                               "positional_embedding", "conv_2d", "conv_1d",
-                              "embedding", "lstm", "gru", "attention")
+                              "embedding", "lstm", "gru", "attention", "custom")
 
 #' Count the weight elements a functional node will allocate
 #'
@@ -1183,8 +1320,10 @@ nn_functional_weight_elements <- function(node, parent_shapes) {
       isz * 2 * units + units * 2 * units + 2 * units +
         isz * units + units * units + units + units
     },
+    "custom" = sum(vapply(nn_custom_weight_shapes(node, psh),
+                          function(s) prod(as.numeric(s)), numeric(1))),
     "input" = , "flatten" = , "permute" = , "reshape" = , "dropout" = , "add" = ,
-    "concatenate" = , "custom" = , "max_pooling_2d" = ,
+    "concatenate" = , "max_pooling_2d" = ,
     "global_max_pooling_2d" = , "global_average_pooling_2d" = 0,
     # A new node type must be listed: a silent 0 here undersizes ctx_weights
     # and makes tidy()/glance() report too few parameters.
@@ -1422,7 +1561,9 @@ nn_build_functional_node <- function(node, built_tensors, built_shapes,
         W <- reuse_weights$weight
         b <- reuse_weights$bias
       } else {
-        W <- ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, fan_in, units)
+        W <- ggml_new_tensor_2d(ctx_weights,
+                                node$config$.weight_ggml_type %||% GGML_TYPE_F32,
+                                fan_in, units)
         b <- ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, units)
         nm <- if (!is.null(node$config$name)) node$config$name else node$id
         ggml_set_name(W, paste0(nm, "_weight"))
@@ -1791,12 +1932,33 @@ nn_build_functional_node <- function(node, built_tensors, built_shapes,
 
     "custom" = {
       input_t <- built_tensors[[node$parents[[1]]$id]]
-      out <- node$config$forward(ctx_compute, input_t)
+      wsh     <- nn_custom_weight_shapes(node, built_shapes[[node$parents[[1]]$id]])
+      w <- list()
+      if (length(wsh) && !is.null(reuse_weights)) {
+        # A later application of a shared layer: same tensors, same shapes.
+        for (nm in names(wsh)) {
+          have <- as.integer(ggml_tensor_shape(reuse_weights[[nm]]))
+          if (prod(have) != prod(wsh[[nm]]) ||
+              !identical(c(have, rep(1L, 4L))[1:4], c(wsh[[nm]], rep(1L, 4L))[1:4]))
+            stop(sprintf(paste0("custom layer '%s' is shared, and its weight '%s' ",
+                                "would be (%s) here but is (%s) at its first application"),
+                         node$config$name, nm, paste(wsh[[nm]], collapse = ", "),
+                         paste(have, collapse = ", ")), call. = FALSE)
+        }
+        w <- reuse_weights
+      } else if (length(wsh)) {
+        for (nm in names(wsh)) {
+          w[[nm]] <- nn_custom_new_weight(ctx_weights, wsh[[nm]])
+          ggml_set_name(w[[nm]], paste0(node$config$name, "_", nm))
+        }
+      }
+      out <- if (length(wsh)) node$config$forward(ctx_compute, input_t, w)
+             else node$config$forward(ctx_compute, input_t)
       if (is.null(out)) {
         stop("Custom layer '", node$config$name, "': forward() returned NULL. ",
              "It must return the ggml tensor produced by its operations.")
       }
-      list(tensor = out, weights = list())
+      list(tensor = out, weights = w)
     },
 
     "add" = {
@@ -2189,8 +2351,11 @@ nn_build_functional_node <- function(node, built_tensors, built_shapes,
 # ggml_cross_entropy_loss() applies log_softmax internally, so a model ending in
 # a softmax activation would have it applied twice during cross-entropy
 # training. Set for fit(), left FALSE for inference.
+# quant: model$compilation$quant (see nn_build_graph()); only ggml_predict()
+# passes it.
 nn_build_functional_graph <- function(model, batch_size, training = FALSE,
-                                      logits_output = FALSE, bn_stats = FALSE) {
+                                      logits_output = FALSE, bn_stats = FALSE,
+                                      quant = NULL) {
   # bn_stats = TRUE (ggml_trainer): collect batch_norm batch statistics for the
   # per-step running update (see nn_bn_register_stats in nn_layers.R).
   bn_sink <- if (isTRUE(bn_stats) && isTRUE(training)) new.env(parent = emptyenv()) else NULL
@@ -2283,6 +2448,9 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
     # (marked by ggml_load_model) keep the behaviour they were trained with.
     if (node$id %in% model[["legacy_rms_bn"]]) node$config$legacy_rms <- TRUE
 
+    # Dense weight type chosen by ggml_quantize_model() (prediction only).
+    node$config$.weight_ggml_type <- quant[[node$id]]$type
+
     result <- nn_build_functional_node(
       node, built_tensors, shapes, ctx_weights, ctx_compute, batch_size,
       training = training,
@@ -2350,11 +2518,15 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
       fan_in <- nn_dense_fan_in(node, psh)
       fan_out <- node$config$units
 
+      q <- quant[[node$id]]
       if (!is.null(sw$weight)) {
-        ggml_backend_tensor_set_data(w$weight, ggml_backend_tensor_get_data(sw$weight))
+        # stored quantized bytes skip the read of the f32 weights
+        nn_set_dense_weight(w$weight,
+                            if (is.null(q$data)) ggml_backend_tensor_get_data(sw$weight),
+                            q)
         ggml_backend_tensor_set_data(w$bias,   ggml_backend_tensor_get_data(sw$bias))
       } else if (!is.null(swd$weight)) {
-        ggml_backend_tensor_set_data(w$weight, swd$weight)
+        nn_set_dense_weight(w$weight, swd$weight, q)
         ggml_backend_tensor_set_data(w$bias,   swd$bias)
       } else {
         nn_init_glorot_uniform(w$weight, fan_in, fan_out)
@@ -2577,6 +2749,17 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
         n <- ggml_nelements(w$attn_drop_mask)
         ggml_backend_tensor_set_data(w$attn_drop_mask,
           as.numeric(stats::runif(n) >= w$attn_drop_rate))
+      }
+      if (is_shareable) initialized_layer_ids <- c(initialized_layer_ids, layer_id)
+
+    } else if (node$node_type == "custom" && length(w)) {
+      wsh <- nn_custom_weight_shapes(node, shapes[[node$parents[[1]]$id]])
+      for (nm in names(w)) {
+        v <- if (!is.null(sw[[nm]])) ggml_backend_tensor_get_data(sw[[nm]])
+             else if (!is.null(swd[[nm]])) swd[[nm]]
+             else nn_custom_init_values(node, nm, wsh[[nm]])
+        ggml_backend_tensor_set_data(w[[nm]], v)
+        if (trainable) ggml_set_param(w[[nm]])
       }
       if (is_shareable) initialized_layer_ids <- c(initialized_layer_ids, layer_id)
 
@@ -3903,7 +4086,8 @@ ggml_predict.ggml_functional_model <- function(model, x, batch_size = 32L,
   n_samples <- length(x_ggml) %/% ne_datapoint
   n_batches <- n_samples %/% batch_size
 
-  graph_info <- nn_build_functional_graph(model, batch_size, training = FALSE)
+  graph_info <- nn_build_functional_graph(model, batch_size, training = FALSE,
+                                          quant = model$compilation$quant)
   n_outputs  <- length(graph_info$outputs)
   sched      <- model$compilation$sched
 

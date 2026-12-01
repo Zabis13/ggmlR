@@ -372,3 +372,18 @@ test_that("parsnip mlp: an empty factor level predicts like an unknown one", {
   expect_equal(p_new$.pred, p_unk$.pred)
   expect_equal(p_na$.pred, p_unk$.pred)
 })
+
+test_that("parsnip mlp: weight_type engine argument quantizes for prediction", {
+  skip_if_not_installed("parsnip")
+  set.seed(3L)
+  df <- data.frame(matrix(rnorm(100L * 32L), 100L, 32L))
+  df$y <- rowSums(df[1:4])
+  spec <- parsnip::mlp(mode = "regression", hidden_units = 32L, epochs = 5L,
+                       dropout = 0) |>
+    parsnip::set_engine("ggml", seed = 1L, backend = "cpu", weight_type = "q8_0")
+  f <- parsnip::fit(spec, y ~ ., data = df)
+  m <- parsnip::extract_fit_engine(f)$model
+  expect_identical(m$compilation$weight_type, "q8_0")
+  expect_identical(unname(m$compilation$quant_types), c("q8_0", "f32"))
+  expect_true(all(is.finite(predict(f, df)$.pred)))
+})

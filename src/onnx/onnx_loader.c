@@ -177,7 +177,8 @@ static void onnx_munmap(uint8_t *data, size_t size, int fd) {
 #define TP_RAW_DATA    9   /* bytes (field 9 in onnx.proto3) */
 #define TP_DOUBLE_DATA 10  /* repeated double, packed */
 #define TP_UINT64_DATA 11  /* repeated uint64, packed */
-#define TP_EXTERNAL    14  /* repeated ExternalData */
+#define TP_EXTERNAL    13  /* repeated StringStringEntryProto (external_data) */
+#define TP_DATA_LOCATION 14 /* enum DataLocation */
 
 static int parse_tensor_proto(pb_reader_t *r, onnx_initializer_t *t) {
     memset(t, 0, sizeof(*t));

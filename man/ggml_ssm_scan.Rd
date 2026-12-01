@@ -65,11 +65,12 @@ view either half rather than computing the offsets by hand -- getting them
 wrong silently reads the state as output.
 }
 
-\section{Inference only}{
+\section{Training}{
 
-\code{GGML_OP_SSM_SCAN} has no backward pass in ggml.  A graph containing it
-runs forward on CPU and Vulkan, but cannot be trained: \code{ggml_fit()} and
-the autograd engine will not produce gradients for it.
+Differentiable with \code{K = 1}: the backward graph reaches
+\code{\link{ggml_ssm_scan_back}}, on the CPU and Vulkan. \code{K > 1} is for
+inference only -- the snapshots serve rollback, and a backward over them
+stops with an error.
 }
 
 \seealso{

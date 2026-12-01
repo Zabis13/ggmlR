@@ -1556,6 +1556,7 @@ pred$score(msr("classif.logloss"))
 - **Weighted training** — `classif.ggml` honours `task$weights_learner`, mapping them to `sample_weight` in `ggml_fit()`.
 - **Callbacks for tuning** — pass `ggml_callback_early_stopping()` etc. via the `callbacks` parameter to drive early stopping inside `mlr3` tuning runs.
 - **Custom architectures** — set `learner$model_fn <- function(task, n_features, n_out, pars) { ... }` to build any ggmlR network you like; the learner handles task → matrix conversion, compilation, training, and prediction.
+- **Quantized prediction** — `weight_type = "f16"` / `"q8_0"` / `"q4_0"` quantizes the dense weights after training (see `ggml_quantize_model()`); a layer that has to stay f32 is reported once per session.
 
 ```r
 # Regression with a custom architecture
@@ -1645,6 +1646,10 @@ emb1 <- predict(fit_reg, mtcars, type = "raw", opts = list(layer = "dense_1"))
 Outside the frameworks, `ggml_embed(model, x, layer)` does the same for any
 trained sequential, functional or `ag_sequential` model: inference mode
 (dropout off, batch norm on running statistics), rows = observations.
+
+`set_engine("ggml", weight_type = "q8_0")` quantizes the dense weights after
+training for faster prediction on wide networks (see `ggml_quantize_model()`);
+a layer that has to stay f32 is reported once per session.
 
 `parsnip`, `tibble`, `rlang`, and `dials` are in `Suggests` — ggmlR only wires up the engine when they are installed.
 
@@ -2119,8 +2124,9 @@ them inference-only; ggmlR adds one for all five, so a Mamba or RWKV block
 trains end to end. `ggml_ssm_conv()` and `ggml_ssm_scan()` also have backward
 Vulkan shaders, so a state-space block trains entirely on the GPU (`d_state`
 128 or 256, Mamba-2 shapes; other shapes compute the backward on the CPU). The
-RWKV and GLA backward kernels are CPU-only, as is `ggml_gated_linear_attn()` in
-the forward direction.
+RWKV and GLA backward kernels run on Vulkan for head size 64 and on the CPU
+otherwise; so does the `ggml_gated_linear_attn()` forward. `ggml_ssm_scan()`
+trains with `K = 1`; its `K > 1` state snapshots are for inference rollback.
 
 The same holds for flash attention: upstream's `ggml_flash_attn_back()` is a
 stub that aborts, so `ggml_flash_attn_ext()` was inference-only. ggmlR
@@ -2206,11 +2212,12 @@ ggml_save_model(model, "my_model.rds")
 model <- ggml_load_model("my_model.rds")
 ```
 
-**File format.** `ggml_save_model()` writes format 3, which adds to format 2 a
+**File format.** `ggml_save_model()` writes format 4. Format 3 added to format 2 a
 functional model's `ggml_freeze_weights()` marks, the compiled `weight_decay`
-and `predict_precision`, and fixed batch-norm statistics. `ggml_load_model()`
-reads formats 2 and 3 and refuses anything newer with a message to update
-ggmlR. Releases before 0.8.7 accept any format from 2 up, so they load a
+and `predict_precision`, and fixed batch-norm statistics; format 4 adds the
+`ggml_quantize_model()` weight type (the file keeps f32 weights, quantized
+again on load). `ggml_load_model()` reads formats 2 to 4, loading older files
+as f32, and refuses anything newer with a message to update ggmlR. Releases before 0.8.7 accept any format from 2 up, so they load a
 format-3 file and ignore its frozen marks and fixed batch-norm statistics
 without a word: load format-3 files with 0.8.7 or later.
 
@@ -2400,6 +2407,25 @@ cost depends on the device and driver: on an RX 9070 under RADV the f32 tiles
 ran at about a seventh of the f16 ones for large multiplies
 (`inst/examples/benchmark_coopmat.R` measures it on yours). The CPU backend is
 exact either way.
+
+### Quantized weights for prediction
+
+`ggml_quantize_model()` stores the weight matrices of the dense layers of a
+trained model as f16, q8_0 or q4_0 for `ggml_predict()`. Training stays f32 and
+the f32 weights are kept, so `ggml_quantize_model(model, "f32")` restores the
+exact prediction.
+
+```r
+q <- ggml_quantize_model(model, "q8_0")   # output layer stays f32 (keep_output)
+q$compilation$quant_types                  # chosen type per dense layer
+ggml_predict(q, x)
+```
+
+q8_0 and q4_0 need a layer's input size to be a multiple of 32; other layers
+stay f32, with a warning of class `ggmlr_quant_fallback`. A quantized model
+refuses `ggml_fit()` until set back to f32; `ggml_save_model()` keeps the
+choice. The gain shows on wide layers: on the CPU q8_0 predicted about 2×
+faster for 256–1024-wide MLPs, nothing for 64-wide ones.
 
 ## Upstream ggml version
 

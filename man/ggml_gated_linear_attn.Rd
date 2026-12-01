@@ -40,11 +40,11 @@ that \code{g} gates, and \code{scale} multiplies the query.
 must be a multiple of \code{n_seqs}.
 }
 
-\section{Backend support}{
+\section{Training}{
 
-CPU only.  Unlike the RWKV and SSM ops, \code{GGML_OP_GATED_LINEAR_ATTN} has
-no Vulkan shader, so a graph containing it falls back to the CPU for this
-node.  It has no backward pass either, so it is inference-only.
+Differentiable: the backward graph reaches
+\code{\link{ggml_gated_linear_attn_back}}. Forward and backward run on
+Vulkan for head size \code{S = 64}, otherwise on the CPU.
 }
 
 \seealso{

@@ -570,3 +570,19 @@ test_that("ggml_search_space(factors = TRUE) adds embed_dim_max", {
   expect_silent(l$param_set$set_values(.values = ss))
   expect_error(ggml_search_space(factors = NA), "TRUE or FALSE")
 })
+
+test_that("mlr3: weight_type quantizes for prediction and survives marshal", {
+  skip_if_no_mlr3()
+  set.seed(42)
+  task <- mlr3::tsk("mtcars")
+  learner <- mlr3::lrn("regr.ggml", epochs = 3L, batch_size = 8L, backend = "cpu",
+                       hidden_layers = c(32L, 32L), weight_type = "f16")
+  learner$train(task)
+  expect_identical(learner$model$model$compilation$weight_type, "f16")
+  r_before <- learner$predict(task)$response
+  learner$marshal()
+  learner$unmarshal()
+  expect_identical(learner$model$model$compilation$weight_type, "f16")
+  expect_lt(max(abs(learner$predict(task)$response - r_before)), 1e-5)
+  expect_error(mlr3::lrn("regr.ggml", weight_type = "q4_k"))
+})

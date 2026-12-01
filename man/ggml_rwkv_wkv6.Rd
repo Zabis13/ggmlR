@@ -51,9 +51,11 @@ occupy the first \code{n_tokens} columns and the final state the remaining
 \code{\link{ggml_rwkv_state}} view either half.
 }
 
-\section{Inference only}{
+\section{Training}{
 
-\code{GGML_OP_RWKV_WKV6} has no backward pass in ggml.
+Differentiable: the backward graph reaches \code{\link{ggml_rwkv_wkv6_back}}.
+The forward runs on the CPU and Vulkan; the backward runs on Vulkan for head
+size \code{S = 64}, otherwise on the CPU.
 }
 
 \seealso{

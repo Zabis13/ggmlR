@@ -341,3 +341,17 @@ test_that("large batch [1,1,4,4]: Relu preserves non-neg values", {
   result <- run_onnx(path, list(X = x))
   expect_equal(as.numeric(result), pmax(x, 0), tolerance = 1e-5)
 })
+
+# ── Input shorter than the tensor ───────────────────────────────
+
+test_that("onnx_run rejects an input shorter than its tensor", {
+  path <- .onnx_make_unary("Relu", c(1L, 4L))
+  m <- onnx_load(path, device = "cpu")
+  expect_equal(as.numeric(onnx_run(m, list(X = c(1, -2, 3, -4)))[[1]]),
+               c(1, 0, 3, 0), tolerance = 1e-6)
+  # a short input used to upload 2 values and keep the rest from the last run
+  expect_error(onnx_run(m, list(X = c(5, 6))), "inference failed")
+  # the model is still usable afterwards
+  expect_equal(as.numeric(onnx_run(m, list(X = c(-1, 2, -3, 4)))[[1]]),
+               c(0, 2, 0, 4), tolerance = 1e-6)
+})

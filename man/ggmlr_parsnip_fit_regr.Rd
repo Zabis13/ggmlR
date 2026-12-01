@@ -32,6 +32,7 @@ ggmlr_parsnip_fit_regr(
   max_grad_norm = Inf,
   embed_dim_max = 50L,
   embed_dim = NULL,
+  weight_type = "f32",
   ...
 )
 }
@@ -97,6 +98,14 @@ predictor: each gets `min(embed_dim_max, ceiling(levels / 2))` columns
 
 \item{embed_dim}{Embedding size given directly: one number for all factor
 predictors, or a vector named by predictor; wins over `embed_dim_max`.}
+
+\item{weight_type}{Weight type of the dense layers for prediction:
+`"f32"` (default), `"f16"`, `"q8_0"` or `"q4_0"`; training stays f32
+(see [ggml_quantize_model()]; the output layer stays f32). Pays off on wide
+networks; not tunable, compare the types on one fitted model instead.
+Layers whose input size is not a multiple of 32 stay f32; that is
+reported once per R session (per process under parallel workers), see
+the `ggmlr_quant_fallback` warning class in [ggml_quantize_model()].}
 
 \item{...}{Unused.}
 }

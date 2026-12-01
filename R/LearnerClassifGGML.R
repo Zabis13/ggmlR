@@ -17,6 +17,15 @@
 #' factor features the default network is a functional model, and an autograd
 #' \code{model_fn} is refused.
 #'
+#' @section Weight type for prediction:
+#' \code{weight_type} (\code{"f32"}, \code{"f16"}, \code{"q8_0"}, \code{"q4_0"})
+#' stores the dense weights of the trained network in that type for prediction
+#' (\code{\link{ggml_quantize_model}}); training stays f32. It pays off on
+#' wide networks. An autograd \code{model_fn} refuses anything but \code{"f32"}.
+#' Layers whose input size is not a multiple of 32 stay f32; that is reported
+#' once per R session (per process under parallel workers), see the
+#' \code{ggmlr_quant_fallback} warning class in \code{\link{ggml_quantize_model}}.
+#'
 #' @section The \code{model_fn} field:
 #' A function with signature
 #' \preformatted{function(task, n_features, n_out, pars) -> ggml_sequential_model}
@@ -196,7 +205,11 @@
         # Factor features: embedding size min(embed_dim_max, ceiling(levels / 2)),
         # or embed_dim (one number, or a vector named by feature) when set.
         embed_dim_max    = paradox::p_int(lower = 1L, default = 50L, tags = "train"),
-        embed_dim        = paradox::p_uty(tags = "train")
+        embed_dim        = paradox::p_uty(tags = "train"),
+        # Dense weight type for prediction (ggml_quantize_model()); training
+        # stays f32. Not for tuning: it does not change the fit.
+        weight_type      = paradox::p_fct(c("f32", "f16", "q8_0", "q4_0"),
+                                          default = "f32", tags = "train")
       )
 
       ps$values <- list(

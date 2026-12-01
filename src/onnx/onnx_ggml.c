@@ -4844,6 +4844,15 @@ static int set_model_inputs(onnx_ggml_ctx_t *ctx,
          * a later allocation somewhere else entirely. */
         int64_t avail = input_lens ? input_lens[i] : ggml_nelements(t);
 
+        /* A shorter input is an error, not a partial upload: the tail of the
+         * tensor would keep whatever the previous run left there. */
+        if (avail < ggml_nelements(t)) {
+            fprintf(stderr, "onnx_ggml: input '%s' has %lld values, expected %lld\n",
+                    input_names[i], (long long)avail,
+                    (long long)ggml_nelements(t));
+            return -1;
+        }
+
         if (t->type == GGML_TYPE_I32) {
             /* Input is integer (e.g. token IDs for Gather/embedding).
              * Caller passes float — convert to int32. */

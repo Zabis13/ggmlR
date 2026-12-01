@@ -53,7 +53,10 @@
   # per factor of min(embed_dim_max, ceiling(levels / 2)) columns, unless
   # embed_dim gives the size (one number for all, or a vector named by factor).
   embed_dim_max    = 50L,
-  embed_dim        = NULL
+  embed_dim        = NULL,
+  # Weight type of the dense layers for prediction (ggml_quantize_model());
+  # training stays f32. Applied once, after ggml_fit, in .ggmlr_tab_fit.
+  weight_type      = "f32"
 )
 
 .ggmlr_tab_schedules <- c("none", "step", "decay_time", "decay_expo", "cyclic",
@@ -96,6 +99,7 @@
   if (length(em) != 1L || is.na(em) || em < 1L)
     stop("'embed_dim_max' must be one positive integer", call. = FALSE)
   spec$embed_dim_max <- em
+  spec$weight_type   <- nn_check_weight_type(spec$weight_type, "weight_type")
   spec$epochs        <- as.integer(spec$epochs)
   spec$batch_size    <- as.integer(spec$batch_size)
   spec$verbose       <- as.integer(spec$verbose)
@@ -374,6 +378,10 @@
       stop(label, ": factor predictors are not supported by the autograd ",
            "tradepath (ag_sequential model_fn): ",
            paste(factors$fac, collapse = ", "), call. = FALSE)
+    if (!identical(spec$weight_type, "f32"))
+      stop(label, ": weight_type = \"", spec$weight_type, "\" is not supported ",
+           "by the autograd tradepath (ag_sequential model_fn); use \"f32\".",
+           call. = FALSE)
     # The autograd loop runs a constant learning rate for a fixed number of
     # epochs; a schedule or early stopping would change the result, so refuse.
     if (!identical(spec$lr_schedule, "none") || !is.null(spec$patience))
@@ -423,9 +431,36 @@
                    callbacks        = callbacks)
   if (!is.null(weights)) fit_args$sample_weight <- as.double(weights)
   out$fit_time <- system.time(out$model <- do.call(ggml_fit, fit_args))[["elapsed"]]
+  # The one place parsnip and mlr3 quantize: after training, for prediction.
+  if (!identical(spec$weight_type, "f32"))
+    out$model <- .ggmlr_tab_quantize(out$model, spec$weight_type, label)
 
   class(out) <- c("ggmlr_tab_model", "list")
   out
+}
+
+# Quantize a fitted engine model. Layers that cannot take the block type fall
+# back to f32; under tuning or resampling every fit would repeat that warning,
+# so the engine reports it once per session (flag in .ggmlr_state) and stays
+# quiet afterwards. The per-layer types remain in model$compilation$quant_types.
+# A direct ggml_quantize_model() call still warns every time.
+.ggmlr_tab_quantize <- function(model, type, label = "ggml") {
+  fb <- NULL
+  model <- withCallingHandlers(
+    ggml_quantize_model(model, type),
+    ggmlr_quant_fallback = function(w) {
+      fb <<- w
+      invokeRestart("muffleWarning")
+    })
+  if (!is.null(fb) && !isTRUE(.ggmlr_state$tab_quant_fallback_warned)) {
+    .ggmlr_state$tab_quant_fallback_warned <- TRUE
+    warning(sprintf(paste0(
+      "%s: weight_type = \"%s\": %d dense layer(s) stay f32, their input size ",
+      "is not a multiple of %d; on networks this narrow quantization gains ",
+      "little. See model$compilation$quant_types. Shown once per session."),
+      label, fb$type, fb$n, fb$block), call. = FALSE)
+  }
+  model
 }
 
 #' Raw predictions of a tabular model

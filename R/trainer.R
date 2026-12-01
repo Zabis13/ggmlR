@@ -223,6 +223,7 @@
 ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
                          loss_mask = NULL, weight_decay = NULL) {
   if (!is.null(weight_decay)) nn_check_weight_decay(weight_decay)
+  nn_stop_if_quantized(model, "ggml_trainer()")
   is_seq <- inherits(model, "ggml_sequential_model")
   is_fun <- inherits(model, "ggml_functional_model")
   if (!is_seq && !is_fun) {
