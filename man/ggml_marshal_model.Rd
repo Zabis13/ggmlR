@@ -17,16 +17,20 @@ A named list with class \code{"ggmlR_marshaled"} containing the
 }
 \description{
 Serializes a trained sequential or functional ggmlR model into a
-self-describing raw container suitable for transport between R sessions or
+self-describing container suitable for transport between R sessions or
 parallel workers (e.g. for \pkg{mlr3} parallel resampling and tuning).
 }
 \details{
-The container wraps the bytes produced by \code{\link{ggml_save_model}}
-together with a format tag, schema version, package/R versions, a SHA-256
-integrity checksum, and a timestamp. Autograd modules are \strong{not}
-supported in this version and cause the function to signal an error; the
-mlr3 learners catch this and fall back to \code{marshaled = FALSE}.
+The payload is \code{\link{ggml_serialize_model}(model, allow_code = TRUE)}
+-- with its own envelope (format versions, length, CRC-32) -- plus the
+package and R versions and a timestamp. Because \code{allow_code = TRUE},
+models with custom layers are carried too, and
+\code{\link{ggml_unmarshal_model}} reads them back in trusted mode: a
+marshaled container is for moving your own model between your own
+processes, not for data from elsewhere. Autograd modules are \strong{not}
+supported and cause an error; the mlr3 learners catch this and fall back to
+\code{marshaled = FALSE}.
 }
 \seealso{
-\code{\link{ggml_unmarshal_model}}, \code{\link{ggml_save_model}}
+\code{\link{ggml_unmarshal_model}}, \code{\link{ggml_serialize_model}}
 }

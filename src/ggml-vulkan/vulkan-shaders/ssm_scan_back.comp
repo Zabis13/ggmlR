@@ -57,7 +57,7 @@ layout(binding = 3) readonly buffer A   { float Av[]; };    // {1, nh}
 layout(binding = 4) readonly buffer B   { float Bv[]; };    // {d_state, ng, nt, ns}
 layout(binding = 5) readonly buffer C   { float Cv[]; };    // {d_state, ng, nt, ns}
 layout(binding = 6) readonly buffer IDS { int ids[]; };     // {ns}
-layout(binding = 7) readonly buffer G   { float grad[]; };  // packed [g_y | g_s]
+layout(binding = 7) readonly buffer G   { float grad[]; };  // packed [g_y | g_s slot 0..K-1]
 layout(binding = 8) buffer DST { float dst[]; };            // packed six gradients
 layout(binding = 9) buffer SCRATCH { float states[]; };     // replayed states
 
@@ -70,6 +70,7 @@ layout(push_constant) uniform PushConstants {
     uint nh, nr, ng, nt, ns;
     uint d_s_off, d_x_off, d_dt_off, d_A_off, d_B_off, d_C_off;  // elements
     uint g_s_off;                                                // elements
+    uint K;                   // snapshot slots in the forward result (>= 1)
 };
 
 shared float red[D_STATE];
@@ -157,6 +158,15 @@ void main() {
         const uint  bc_off = i3 * (B_nb3 / 4) + i2 * (B_nb2 / 4) + g * D_STATE + tid;
         const float Bs = Bv[bc_off];
         const float Cs = Cv[i3 * (C_nb3 / 4) + i2 * (C_nb2 / 4) + g * D_STATE + tid];
+
+        // Snapshot slot k = nt-1-t (1 <= k < K) is this token's state, so its
+        // gradient joins the carry here. Per-invocation only (state index
+        // tid), uniform across the workgroup -- no barrier is affected. Slots
+        // k >= nt were never written by the forward and get no gradient.
+        const uint slot = nt - 1u - i2;
+        if (slot > 0u && slot < K) {
+            gs += grad[g_s_off + tid + ii * D_STATE + (slot * ns + i3) * D_STATE * nr * nh];
+        }
 
         const float gy = grad[ii + i2 * nh * nr + i3 * nt * nh * nr];
 

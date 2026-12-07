@@ -147,3 +147,23 @@ test_that("an embedding -> GRU model compiles and trains", {
   expect_true(all(is.finite(fit$history$train_loss)))
   expect_equal(dim(ggml_predict(fit, x)), c(n, n_cls))
 })
+
+test_that("ggml_predict checks token indices of every int32 input, naming it", {
+  ggml_set_n_threads(2L)
+  set.seed(21L)
+  num <- ggml_input(shape = 2L, name = "num")
+  tok <- ggml_input(shape = 3L, dtype = "int32", name = "tok")   # second input
+  e <- tok |> ggml_layer_embedding(vocab_size = 6L, dim = 2L) |> ggml_layer_flatten()
+  m <- ggml_compile(
+    ggml_model(inputs = list(num, tok),
+               outputs = ggml_layer_concatenate(list(num, e)) |> ggml_layer_dense(1L)),
+    optimizer = "adam", loss = "mse", backend = "cpu")
+  num_x <- matrix(c(0.5, -1, 2, 0), 2L)
+  ok <- matrix(c(0L, 5L, 1L, 2L, 3L, 4L), 2L)
+  expect_identical(dim(ggml_predict(m, list(num_x, ok))), c(2L, 1L))
+  hi <- ok; hi[2L, 1L] <- 6L
+  expect_error(ggml_predict(m, list(num_x, hi)),
+               "input 'tok': token index out of range: found 6, the embedding has 6 rows")
+  lo <- ok; lo[1L, 3L] <- -1L
+  expect_error(ggml_predict(m, list(num_x, lo)), "input 'tok'.*found -1")
+})

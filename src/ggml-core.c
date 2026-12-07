@@ -1195,9 +1195,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     // DIVERGENCE from upstream: counter-based random numbers, see ggml_rand().
     "RAND",
     "OUT_PROD_ROWSUM",
+    "CROSS_ENTROPY_LOSS_EXT",
+    "CROSS_ENTROPY_LOSS_EXT_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1331,9 +1333,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     // DIVERGENCE from upstream: counter-based random numbers, see ggml_rand().
     "rand(key)",
     "out_prod_rowsum(a,b)",
+    "cross_entropy_loss_ext(x,y)",
+    "cross_entropy_loss_ext_back(x,y)",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 

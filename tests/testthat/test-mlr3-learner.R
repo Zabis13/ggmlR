@@ -278,7 +278,7 @@ test_that("ggml_marshal_model / ggml_unmarshal_model roundtrip on sequential", {
   blob <- ggml_marshal_model(m)
   expect_s3_class(blob, "ggmlR_marshaled")
   expect_equal(blob$format, "ggmlR.marshal")
-  expect_equal(blob$version, 1L)
+  expect_equal(blob$version, 2L)
   expect_equal(blob$api, "sequential")
   expect_true(is.raw(blob$payload))
   expect_gt(length(blob$payload), 0L)
@@ -294,19 +294,43 @@ test_that("ggml_marshal_model / ggml_unmarshal_model roundtrip on sequential", {
   expect_lt(max(abs(p1 - p2)), 1e-5)
 })
 
-test_that("ggml_unmarshal_model detects a corrupted payload via sha256", {
-  skip_if_not_installed("digest")
-
+test_that("ggml_unmarshal_model detects a corrupted payload via the CRC", {
   m <- ggml_default_mlp(n_features = 3L, n_out = 2L, task_type = "classif",
                         hidden_layers = c(4L))
   m <- ggml_compile(m, optimizer = "adam",
                     loss = "categorical_crossentropy", backend = "cpu")
   blob <- ggml_marshal_model(m)
 
-  # Flip one byte in the payload
-  blob$payload[1L] <- as.raw(bitwXor(as.integer(blob$payload[1L]), 0xFFL))
+  # Flip one byte in the payload body (past the envelope header)
+  n <- length(blob$payload)
+  blob$payload[n] <- as.raw(bitwXor(as.integer(blob$payload[n]), 0xFFL))
   expect_error(ggml_unmarshal_model(blob, backend = "cpu"),
-               "checksum mismatch")
+               "CRC-32 mismatch")
+})
+
+test_that("ggml_unmarshal_model still reads version 1 containers (RDS + sha256)", {
+  skip_if_not_installed("digest")
+
+  m <- ggml_default_mlp(n_features = 3L, n_out = 2L, task_type = "classif",
+                        hidden_layers = c(4L))
+  m <- ggml_compile(m, optimizer = "adam",
+                    loss = "categorical_crossentropy", backend = "cpu")
+  f <- tempfile(fileext = ".rds")
+  on.exit(unlink(f))
+  ggml_save_model(m, f)
+  payload <- readBin(f, "raw", n = file.info(f)$size)
+  v1 <- structure(list(format = "ggmlR.marshal", version = 1L, api = "sequential",
+                       backend = "cpu",
+                       sha256 = digest::digest(payload, algo = "sha256",
+                                               serialize = FALSE),
+                       payload = payload),
+                  class = "ggmlR_marshaled")
+  m2 <- ggml_unmarshal_model(v1, backend = "cpu")
+  x <- matrix(runif(12), 4L, 3L)
+  expect_equal(ggml_predict(m2, x), ggml_predict(m, x), tolerance = 1e-6)
+
+  v1$payload[length(payload)] <- as.raw(bitwXor(as.integer(payload[length(payload)]), 0xFFL))
+  expect_error(ggml_unmarshal_model(v1, backend = "cpu"), "checksum mismatch")
 })
 
 test_that("learner $marshal() / $unmarshal() roundtrip on classif", {

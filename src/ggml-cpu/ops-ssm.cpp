@@ -1267,8 +1267,12 @@ static void ggml_compute_forward_ssm_scan_back_f32(
     float * d_B  = d_A  + n_A_el;
     float * d_C  = d_B  + n_B_el;
 
-    // The forward result is outputs followed by final states, so the incoming
-    // gradient splits the same way.
+    // The forward result is outputs followed by K state snapshots, so the
+    // incoming gradient splits the same way: slot k (block k*ns + i3) is the
+    // state after token nt-1-k; slot 0 is the final state.
+    const int64_t K = ggml_get_op_params_i32(dst, 0);
+    GGML_ASSERT(K >= 1);
+    GGML_ASSERT(ggml_nelements(src7) == n_x_el + K*n_s_el);
     const float * g_y = (const float *) src7->data;
     const float * g_s = g_y + n_x_el;
 
@@ -1364,6 +1368,17 @@ static void ggml_compute_forward_ssm_scan_back_f32(
                         + i2*(src4->nb[2]) + i3*(src4->nb[3]));
                     const float * C = (const float *) ((const char *) src5->data
                         + i2*(src5->nb[2]) + i3*(src5->nb[3]));
+
+                    // Snapshot slot k = nt-1-i2 (1 <= k < K) is this token's
+                    // state, so its gradient joins the carry here. Slots k >= nt
+                    // were never written by the forward and get no gradient.
+                    const int64_t slot = nt - 1 - i2;
+                    if (slot > 0 && slot < K) {
+                        const float * g_snap = g_s + (slot*ns + i3)*nc*nr*nh + ii*nc;
+                        for (int64_t i0 = 0; i0 < nc; ++i0) {
+                            gs[i0] += g_snap[i0];
+                        }
+                    }
 
                     const float gy = g_y[ii + i2*nh*nr + i3*nt*nh*nr];
                     const float dtp = dtp_v[i2];

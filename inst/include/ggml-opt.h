@@ -36,7 +36,51 @@ extern "C" {
         GGML_OPT_LOSS_TYPE_MEAN_ABSOLUTE_ERROR,         // MAE / L1 (ggmlR extension)
         GGML_OPT_LOSS_TYPE_HUBER,                       // Huber / smooth L1, delta = 1 (ggmlR extension)
         GGML_OPT_LOSS_TYPE_BINARY_CROSS_ENTROPY,        // per-element binary CE (ggmlR extension)
+        // Class-index labels (ggmlR extension). Internal representation: the
+        // dataset stores the 0-based index as an F32 value, one per output row
+        // ([rows_per_datapoint, nbatch]); the graph casts it to I32 once and
+        // feeds ggml_cross_entropy_loss_ext() and the accuracy count. F32 is
+        // used only because a dataset holds a single label type shared by all
+        // heads; when mixed-type datasets exist the cast node simply goes away.
+        // PRECONDITION for direct C callers: every label is an integer in
+        // [0, C) (C = ne[0] of the head's output, C <= 2^24). The R API checks
+        // this before data reaches the dataset. An out-of-range value cannot
+        // make the loss kernel read out of bounds (that row contributes 0),
+        // but NaN / non-integer / huge values give an unspecified index in the
+        // float->int cast, which then only affects the accuracy count: such a
+        // row counts as a wrong prediction, so a direct C caller feeding bad
+        // labels gets a silently too-low accuracy (no warning is raised).
+        GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY,
+        // Loss built by the caller through ggml_opt_params::custom_build
+        // (ggmlR extension). Static graphs only.
+        GGML_OPT_LOSS_TYPE_CUSTOM,
     };
+
+    // Custom loss builder (ggmlR extension), for GGML_OPT_LOSS_TYPE_CUSTOM heads.
+    //
+    // Called once per CUSTOM head during ggml_opt_init(), on the calling thread,
+    // and never again: the training, gradient and evaluation graphs are all
+    // derived from the forward graph it contributes to. It must therefore be
+    // pure (no side effects, no state kept between calls).
+    //
+    //   ctx      metadata-only context (no_alloc) for the loss nodes; its size
+    //            is custom_max_nodes tensors. Intermediate nodes are allocated
+    //            by the backend scheduler like every other graph node.
+    //   outputs  the head's output tensor
+    //   labels   F32 tensor with the shape of outputs, filled from the dataset
+    //            for every batch (statically allocated by ggml-opt)
+    //   head     head index
+    //
+    // Must return a scalar F32 tensor created in ctx, or NULL on failure
+    // (ggml_opt_init then returns NULL). The returned value is used as is:
+    // the reduction over the batch (mean or sum) is entirely the caller's
+    // choice; ggml-opt only divides by opt_period, as for the built-in losses.
+    typedef struct ggml_tensor * (*ggml_opt_custom_loss_build_t)(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * outputs,
+            struct ggml_tensor  * labels,
+            int64_t               head,
+            void                * userdata);
 
     // ====== Dataset ======
 
@@ -51,6 +95,9 @@ extern "C" {
 
     // get underlying tensors that store the data
     GGML_API int64_t              ggml_opt_dataset_ndata (ggml_opt_dataset_t dataset);
+    // ggmlR extension (DIVERGENCE): shard permutation (length = number of shards) and shard size
+    GGML_API const int64_t *      ggml_opt_dataset_permutation (ggml_opt_dataset_t dataset, int64_t * n);
+    GGML_API int64_t              ggml_opt_dataset_ndata_shard (ggml_opt_dataset_t dataset);
     GGML_API struct ggml_tensor * ggml_opt_dataset_data  (ggml_opt_dataset_t dataset); // shape = [ne_datapoint, ndata]
     GGML_API struct ggml_tensor * ggml_opt_dataset_labels(ggml_opt_dataset_t dataset); // shape = [nd_label,     ndata]
 
@@ -66,6 +113,21 @@ extern "C" {
 
     // shuffle idata first datapoints from dataset with RNG from opt_ctx, shuffle all datapoints if idata is negative
     GGML_API void ggml_opt_dataset_shuffle(ggml_opt_context_t opt_ctx, ggml_opt_dataset_t dataset, int64_t idata);
+
+    // ggmlR extension (DIVERGENCE): seed the shuffle RNG used by
+    // ggml_opt_dataset_shuffle(). Unseeded contexts keep upstream's fixed seed
+    // (5489). The flag is per context and is not cleared by ggml_opt_reset().
+    GGML_API void ggml_opt_set_rng_seed(ggml_opt_context_t opt_ctx, uint32_t seed);
+    GGML_API bool ggml_opt_rng_seeded  (ggml_opt_context_t opt_ctx);
+
+    // ggmlR extension (DIVERGENCE): checkpoint/resume. The shuffle RNG state as
+    // text (returns its length; writes at most cap-1 chars + NUL when buf is
+    // not NULL), put back with its seeded flag; false on an unreadable state.
+    // The dataset permutation, set only to a permutation of 0..n-1 of its own
+    // length (false otherwise, nothing changed).
+    GGML_API size_t ggml_opt_rng_state_get(ggml_opt_context_t opt_ctx, char * buf, size_t cap);
+    GGML_API bool   ggml_opt_rng_state_set(ggml_opt_context_t opt_ctx, const char * state, bool seeded);
+    GGML_API bool   ggml_opt_dataset_set_permutation(ggml_opt_dataset_t dataset, const int64_t * perm, int64_t n);
 
     // get batch at position ibatch from dataset and copy the data to data_batch and labels_batch
     GGML_API void ggml_opt_dataset_get_batch(
@@ -139,6 +201,13 @@ extern "C" {
     GGML_API struct ggml_opt_optimizer_params ggml_opt_get_constant_optimizer_params(void * userdata);
 
     // parameters for initializing a new optimization context
+    // ggmlR (DIVERGENCE): layout version of struct ggml_opt_params, bumped
+    // whenever ggmlR appends fields. 1 = up to max_grad_norm; 2 = + per-head
+    // label_smoothing / focal_gamma / focal_alpha(_n) and the custom-loss
+    // builder (custom_build, custom_build_ud, custom_max_nodes).
+    // Always obtain the struct from ggml_opt_default_params*().
+#define GGMLR_OPT_PARAMS_VERSION 2
+
     struct ggml_opt_params {
         ggml_backend_sched_t backend_sched; // defines which backends are used to construct the compute graphs
 
@@ -188,6 +257,38 @@ extern "C" {
         // i.e. scaled by min(1, max_grad_norm / (norm + 1e-6)), the formula
         // ag_capture_step() uses. 0 (the default) turns it off.
         float max_grad_norm;
+
+        // ---- ggmlR extensions, appended (DIVERGENCE). ggml_opt_default_params()
+        // zero-fills them; a struct built by hand instead would carry garbage
+        // here, so always start from ggml_opt_default_params*().
+        //
+        // Per-head cross-entropy parameters, each an array of n_heads values
+        // (n_heads = n_loss, or 1 in single-head mode) or NULL for the default.
+        // They apply to CROSS_ENTROPY and SPARSE_CROSS_ENTROPY heads only and
+        // must stay at their defaults for every other head.
+        //   label_smoothing  eps in [0, 1)                       (default 0)
+        //   focal_gamma      gamma >= 0, finite                  (default 0)
+        //   focal_alpha      per-class weights: NULL or C finite values >= 0
+        //   focal_alpha_n    length of each focal_alpha entry (must equal C)
+        // alpha scales each class term; the loss is still divided by the
+        // number of rows N, NOT by the summed weight of the true classes (the
+        // Keras focal convention, unlike PyTorch's weighted mean reduction).
+        // Routing (one place, see ce_route() in ggml-opt.cpp): a CROSS_ENTROPY
+        // head with only eps > 0 keeps ggml_cross_entropy_loss() on smoothed
+        // labels; gamma > 0, alpha, or SPARSE labels use
+        // ggml_cross_entropy_loss_ext(). All defaults: graph unchanged.
+        const float         * label_smoothing;
+        const float         * focal_gamma;
+        const float * const * focal_alpha;
+        const int64_t       * focal_alpha_n;
+
+        // CUSTOM heads: builder, its userdata, and the tensor budget of its
+        // context per CUSTOM head (0 = 256). The graph size grows by
+        // 8 * custom_max_nodes per CUSTOM head to leave room for the backward
+        // pass and the optimizer step.
+        ggml_opt_custom_loss_build_t custom_build;
+        void                       * custom_build_ud;
+        int64_t                      custom_max_nodes;
     };
 
     // get parameters for an optimization context with defaults set where possible
@@ -207,6 +308,13 @@ extern "C" {
             const float                   * loss_w);
 
     GGML_API ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params);
+
+    // ggmlR (DIVERGENCE): ggml_opt_init() returns NULL instead of asserting
+    // when the ggmlR loss extensions are invalid (bad label_smoothing /
+    // focal_gamma / focal_alpha, a failing or misbehaving custom_build, ...),
+    // after freeing everything it created. This returns the reason, for the
+    // calling thread; "" if the last init on this thread did not fail that way.
+    GGML_API const char * ggml_opt_init_last_error(void);
     GGML_API void ggml_opt_free(ggml_opt_context_t opt_ctx);
 
     // set gradients to zero, initialize loss, and optionally reset the optimizer
@@ -221,6 +329,10 @@ extern "C" {
     // ggmlR extension: tensor `name` in the graph last allocated by opt_ctx (with
     // static graphs that is a copy of the caller's graph); NULL if absent.
     GGML_API struct ggml_tensor * ggml_opt_graph_tensor(ggml_opt_context_t opt_ctx, const char * name);
+    // ggmlR, DEBUG / NOT STABLE: number of nodes in the graph opt_ctx last
+    // allocated (-1 if none). For tests pinning graph structure only; may
+    // change or disappear without notice -- not part of the public contract.
+    GGML_API int ggml_opt_graph_n_nodes(ggml_opt_context_t opt_ctx);
 
     // get underlying tensors that store data
     // if not using static graphs these pointers become invalid with the next call to ggml_opt_alloc
@@ -257,6 +369,18 @@ extern "C" {
 
     // get the gradient accumulator for a node from the forward graph
     GGML_API struct ggml_tensor * ggml_opt_grad_acc(ggml_opt_context_t opt_ctx, struct ggml_tensor * node);
+
+    // ggmlR extension (DIVERGENCE): optimizer state for checkpoint/resume.
+    // ready = static graphs, optimizer graph built, AdamW momenta allocated.
+    // ggml_opt_momenta() returns false (all outputs NULL) for a slot that is
+    // not a parameter; slots run 0 .. ggml_opt_n_momenta() - 1.
+    GGML_API bool    ggml_opt_state_ready(ggml_opt_context_t opt_ctx);
+    GGML_API int64_t ggml_opt_get_iter   (ggml_opt_context_t opt_ctx);
+    GGML_API bool    ggml_opt_set_iter   (ggml_opt_context_t opt_ctx, int64_t iter); // false if not ready or iter < 1
+    GGML_API int32_t ggml_opt_get_opt_i  (ggml_opt_context_t opt_ctx);               // position inside the accumulation period
+    GGML_API int64_t ggml_opt_n_momenta  (ggml_opt_context_t opt_ctx);
+    GGML_API bool    ggml_opt_momenta    (ggml_opt_context_t opt_ctx, int64_t i,
+            struct ggml_tensor ** param, struct ggml_tensor ** m, struct ggml_tensor ** v);
 
     GGML_API enum ggml_opt_optimizer_type ggml_opt_context_optimizer_type(ggml_opt_context_t); //TODO consistent naming scheme
 

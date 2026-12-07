@@ -14,7 +14,8 @@ ggml_opt_init_for_fit(
   outputs = NULL,
   loss_mask_ne0 = NULL,
   weight_decay = 0,
-  max_grad_norm = NULL
+  max_grad_norm = NULL,
+  loss_ext = NULL
 )
 }
 \arguments{
@@ -41,6 +42,40 @@ Applied to trainable parameters only, so frozen weights are not decayed.}
 
 \item{max_grad_norm}{Clip gradients by their global L2 norm before each
 optimizer step: \code{NULL}, \code{Inf} or 0 = off, otherwise a positive number.}
+
+\item{loss_ext}{\code{NULL} (defaults) or a list of loss extensions, every
+per-head entry holding one value per output head:
+\describe{
+  \item{\code{label_smoothing}}{numeric, \code{eps} in \code{[0, 1)}: the
+    target becomes \code{y * (1 - eps) + eps / C}.}
+  \item{\code{focal_gamma}}{numeric, \code{>= 0}: focal factor
+    \code{(1 - p)^gamma}, applied to every class with weight \code{q_c}
+    (Keras convention).}
+  \item{\code{focal_alpha}}{list of numeric vectors (one weight per
+    class, finite, \code{>= 0}) or \code{NULL}. Each class term is scaled,
+    but the loss is still divided by the number of rows -- not by the
+    summed weight of the true classes as in PyTorch's weighted mean -- so
+    the scale of the loss differs from PyTorch's \code{weight=}.}
+  \item{\code{custom_fns}}{list of functions or \code{NULL}, for
+    \code{ggml_opt_loss_type_custom()} heads. Called once per head at
+    init as \code{f(ctx, y_pred, y_true, head)} and must return a scalar
+    F32 tensor built with ggml ops in \code{ctx}. It must be pure: it is
+    never called again, all graphs derive from that one call. The batch
+    reduction (mean or sum) is up to the function; ggml-opt only divides
+    by \code{opt_period}. The tensors it sees are invalid once init
+    returns. It may not create constant (leaf) tensors -- the context has
+    no data buffer. Scalar constants go into ops as arguments:
+    \code{ggml_scale(ctx, x, s)} for \code{x * s},
+    \code{ggml_scale_bias(ctx, x, s, b)} for \code{x * s + b} (e.g. an
+    epsilon before a log:
+    \code{ggml_log(ctx, ggml_scale_bias(ctx, p, 1 - 2 * eps, eps))});
+    tensor-valued constants must come in through the labels. Every op
+    used must have a backward pass (\code{ggml_clamp}, for one, has
+    none).}
+  \item{\code{custom_max_nodes}}{tensor budget per custom head (default
+    256); going over it is an error at init.}
+}
+The three cross-entropy entries apply to cross-entropy heads only.}
 }
 \value{
 List with elements `opt_ctx` and `lr_ud`

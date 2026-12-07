@@ -14,6 +14,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <sstream>
 #include <vector>
 
 // Use R's REprintf for stderr output — fprintf(stderr,...) crashes in C++ within R packages
@@ -75,7 +76,8 @@ struct ggml_opt_context {
     ggml_backend_buffer_t      buf_static           = nullptr;
     ggml_backend_buffer_t      buf_momenta          = nullptr;
     ggml_backend_buffer_t      buf_cpu              = nullptr;
-    std::mt19937               rng;
+    std::mt19937               rng;          // default-constructed: seed 5489, as upstream
+    bool                       rng_seeded = false; // DIVERGENCE (ggmlR): set by ggml_opt_set_rng_seed()
     enum ggml_opt_build_type   build_type;
     enum ggml_opt_build_type   build_type_alloc;
 
@@ -97,6 +99,27 @@ struct ggml_opt_context {
     int64_t                              loss_mask_ne0 = 0; // weighted-MSE weight width; 0/1 = per-datapoint
     std::vector<struct ggml_tensor *>    losses;       // per-head scalars, before reduction
     std::vector<bool>                    loss_per_datapoint_head;
+
+    // ggmlR: per-head cross-entropy parameters (see ggml_opt_params).
+    std::vector<float>                   label_smoothing;
+    std::vector<float>                   focal_gamma;
+    std::vector<std::vector<float>>      focal_alpha;  // empty = no alpha
+    // Alpha as a [C] tensor in ctx_static: created once, filled by
+    // ggml_opt_alloc_static() right after buf_static is allocated.
+    std::vector<struct ggml_tensor *>    alpha_t;
+    // Sparse heads: the I32 label index (cast node), shared by the loss and
+    // the accuracy count. Rebuilt with the graph.
+    std::vector<struct ggml_tensor *>    labels_idx;
+
+    // ggmlR: CUSTOM heads. ctx_custom is metadata-only (no buffer): its nodes
+    // are allocated by the scheduler like any other graph node. It lives as
+    // long as the opt context.
+    ggml_opt_custom_loss_build_t         custom_build     = nullptr;
+    void                               * custom_build_ud  = nullptr;
+    int64_t                              custom_max_nodes = 0;
+    struct ggml_context                * ctx_custom       = nullptr;
+    std::vector<struct ggml_tensor *>    custom_labels;  // in ctx_static
+    std::vector<struct ggml_tensor *>    custom_loss;    // in ctx_custom
 
     // Offset of each head's labels within a dataset label row, in elements.
     // The dataset stores all heads' labels concatenated along ne[0]; empty (or
@@ -120,6 +143,9 @@ struct ggml_opt_context {
     std::vector<struct ggml_tensor *> grad_accs;
     std::vector<struct ggml_tensor *> grad_m;
     std::vector<struct ggml_tensor *> grad_v;
+    // ggmlR: the parameter tensor each grad_m/grad_v slot belongs to, recorded
+    // at build time so ggml_opt_momenta() does not depend on gf->nodes order.
+    std::vector<struct ggml_tensor *> momenta_param;
 
     int64_t iter               = 1;
     int32_t opt_period         = 1;
@@ -262,6 +288,18 @@ int64_t ggml_opt_dataset_ndata(ggml_opt_dataset_t dataset) {
     return dataset->ndata;
 }
 
+// DIVERGENCE from upstream (ggmlR): the shard permutation, read-only. After a
+// ggml_opt_dataset_shuffle() the first idata_split/ndata_shard entries name the
+// training shards; ggml_fit(augment = ) needs them to rewrite exactly those rows.
+const int64_t * ggml_opt_dataset_permutation(ggml_opt_dataset_t dataset, int64_t * n) {
+    *n = (int64_t) dataset->permutation.size();
+    return dataset->permutation.data();
+}
+
+int64_t ggml_opt_dataset_ndata_shard(ggml_opt_dataset_t dataset) {
+    return dataset->ndata_shard;
+}
+
 struct ggml_tensor * ggml_opt_dataset_data(ggml_opt_dataset_t dataset) {
     return dataset->data;
 }
@@ -281,6 +319,72 @@ void ggml_opt_dataset_shuffle(ggml_opt_context_t opt_ctx, ggml_opt_dataset_t dat
     GGML_ASSERT(idata % dataset->ndata_shard == 0);
     const int64_t ishard_max = idata / dataset->ndata_shard;
     std::shuffle(dataset->permutation.begin(), dataset->permutation.begin() + ishard_max, opt_ctx->rng);
+}
+
+// DIVERGENCE from upstream (ggmlR): seeding of the shuffle RNG. Upstream never
+// seeds opt_ctx->rng, so every context shuffles in the same fixed order (seed
+// 5489) whatever the host program does. ggmlR seeds it once per context from
+// R's RNG, lazily, right before the first shuffle (r_opt_dataset_shuffle in
+// r_interface_opt.c), so set.seed() reproduces and varies the order while
+// runs that never shuffle draw nothing. Additive: without a call to
+// ggml_opt_set_rng_seed() the behaviour is upstream's.
+//
+// The seed belongs to the context's lifetime: ggml_opt_reset() does NOT clear
+// it, and the stream simply continues across epochs and resets -- a reused
+// context therefore shuffles differently from a fresh one under the same
+// set.seed(), as a fresh context draws a new seed.
+void ggml_opt_set_rng_seed(ggml_opt_context_t opt_ctx, uint32_t seed) {
+    opt_ctx->rng.seed(seed);
+    opt_ctx->rng_seeded = true;
+}
+
+bool ggml_opt_rng_seeded(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->rng_seeded;
+}
+
+// DIVERGENCE from upstream (ggmlR): checkpoint/resume of ggml_fit(). The
+// shuffle RNG state (its standard textual representation, the same on every
+// conforming standard library) and the dataset permutation are saved with a
+// checkpoint and put back on resume, so a resumed run shuffles exactly as an
+// uninterrupted one.
+size_t ggml_opt_rng_state_get(ggml_opt_context_t opt_ctx, char * buf, size_t cap) {
+    std::ostringstream os;
+    os << opt_ctx->rng;
+    const std::string s = os.str();
+    if (buf != nullptr && cap > 0) {
+        const size_t k = std::min(cap - 1, s.size());
+        memcpy(buf, s.data(), k);
+        buf[k] = '\0';
+    }
+    return s.size();
+}
+
+bool ggml_opt_rng_state_set(ggml_opt_context_t opt_ctx, const char * state, bool seeded) {
+    std::istringstream is(state);
+    std::mt19937 rng;
+    is >> rng;
+    if (is.fail()) {
+        return false;
+    }
+    opt_ctx->rng        = rng;
+    opt_ctx->rng_seeded = seeded;
+    return true;
+}
+
+// Refuses anything but a permutation of 0..n-1 of the dataset's own length.
+bool ggml_opt_dataset_set_permutation(ggml_opt_dataset_t dataset, const int64_t * perm, int64_t n) {
+    if (n != (int64_t) dataset->permutation.size()) {
+        return false;
+    }
+    std::vector<char> seen((size_t) n, 0);
+    for (int64_t i = 0; i < n; i++) {
+        if (perm[i] < 0 || perm[i] >= n || seen[(size_t) perm[i]]) {
+            return false;
+        }
+        seen[(size_t) perm[i]] = 1;
+    }
+    std::copy(perm, perm + n, dataset->permutation.begin());
+    return true;
 }
 
 void ggml_opt_dataset_get_batch(ggml_opt_dataset_t dataset, struct ggml_tensor * data_batch, struct ggml_tensor * labels_batch, int64_t ibatch) {
@@ -460,6 +564,13 @@ struct ggml_opt_params ggml_opt_default_params(
         /*get_opt_pars_ud =*/ nullptr,
         /*optimizer       =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
         /*max_grad_norm   =*/ 0.0f,
+        /*label_smoothing =*/ nullptr,
+        /*focal_gamma     =*/ nullptr,
+        /*focal_alpha     =*/ nullptr,
+        /*focal_alpha_n   =*/ nullptr,
+        /*custom_build    =*/ nullptr,
+        /*custom_build_ud =*/ nullptr,
+        /*custom_max_nodes=*/ 0,
     };
 }
 
@@ -553,7 +664,26 @@ static ggml_cgraph * dup_graph(ggml_context * ctx, ggml_cgraph * src) {
 // `suffix` is appended to every node name so that heads stay distinguishable
 // in graph dumps; it must be "" for the single-head case to keep the node
 // names bit-identical to the pre-multi-loss graph.
+// ggmlR: the single place that decides which kernel a cross-entropy head uses.
+//   CE_ROUTE_PLAIN     ggml_cross_entropy_loss on the labels -- the original
+//                      graph, node for node (all parameters at default)
+//   CE_ROUTE_SMOOTHED  ggml_cross_entropy_loss on scale_bias(labels): only
+//                      eps > 0. Kept on the old op because it is already
+//                      stable and has Vulkan shaders.
+//   CE_ROUTE_EXT       ggml_cross_entropy_loss_ext: sparse labels, gamma > 0,
+//                      or alpha (only the new op has per-class weights).
+enum ce_route_t { CE_ROUTE_PLAIN, CE_ROUTE_SMOOTHED, CE_ROUTE_EXT };
+
+static ce_route_t ce_route(enum ggml_opt_loss_type type, float eps, float gamma, bool has_alpha) {
+    if (type == GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY || gamma > 0.0f || has_alpha) {
+        return CE_ROUTE_EXT;
+    }
+    return eps > 0.0f ? CE_ROUTE_SMOOTHED : CE_ROUTE_PLAIN;
+}
+
 static struct ggml_tensor * build_one_loss(
+        ggml_opt_context_t         opt_ctx,
+        size_t                     head,
         struct ggml_context      * ctx_results,
         struct ggml_tensor       * outputs,
         enum ggml_opt_loss_type    loss_type,
@@ -587,16 +717,80 @@ static struct ggml_tensor * build_one_loss(
             *loss_per_datapoint_out = false;
             break;
         }
-        case GGML_OPT_LOSS_TYPE_CROSS_ENTROPY: {
-            labels = ggml_dup_tensor(ctx_results, outputs);
+        case GGML_OPT_LOSS_TYPE_CROSS_ENTROPY:
+        case GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY: {
+            const float eps   = opt_ctx->label_smoothing[head];
+            const float gamma = opt_ctx->focal_gamma[head];
+            const bool  has_a = !opt_ctx->focal_alpha[head].empty();
+            const int64_t C   = outputs->ne[0];
+            const bool sparse = loss_type == GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY;
+
+            if (sparse) {
+                // F32 index per output row, [rows_per_datapoint, nbatch];
+                // cast once to I32 (shared with the accuracy count below).
+                GGML_ASSERT(C <= (int64_t(1) << 24) &&
+                    "sparse cross-entropy: at most 2^24 classes (labels are stored as F32 indices)");
+                const int64_t nbatch = ggml_opt_batch_size(outputs);
+                const int64_t nrows  = ggml_nrows(outputs);
+                GGML_ASSERT(nrows % nbatch == 0);
+                labels = ggml_new_tensor_2d(ctx_results, GGML_TYPE_F32, nrows / nbatch, nbatch);
+            } else {
+                labels = ggml_dup_tensor(ctx_results, outputs);
+            }
             ggml_set_input(labels);
             name(labels, "labels");
-            loss = ggml_cross_entropy_loss(ctx_results, outputs, labels);
-            name(loss, "loss_cross_entropy");
+
+            if (has_a && !opt_ctx->alpha_t[head]) {
+                GGML_ASSERT(int64_t(opt_ctx->focal_alpha[head].size()) == C &&
+                    "focal_alpha: length must equal the number of classes (ne[0] of the head's output)");
+                // In ctx_static whatever ctx_results is: alpha is constant and
+                // is uploaded once, by ggml_opt_alloc_static().
+                opt_ctx->alpha_t[head] = ggml_new_tensor_1d(opt_ctx->ctx_static, GGML_TYPE_F32, C);
+                ggml_set_name(opt_ctx->alpha_t[head], ("loss_alpha" + suffix).c_str());
+            }
+
+            switch (ce_route(loss_type, eps, gamma, has_a)) {
+                case CE_ROUTE_PLAIN: {
+                    loss = ggml_cross_entropy_loss(ctx_results, outputs, labels);
+                    name(loss, "loss_cross_entropy");
+                } break;
+                case CE_ROUTE_SMOOTHED: {
+                    struct ggml_tensor * q = ggml_scale_bias(ctx_results, labels,
+                        1.0f - eps, eps / (float) C);
+                    name(q, "labels_smoothed");
+                    loss = ggml_cross_entropy_loss(ctx_results, outputs, q);
+                    name(loss, "loss_cross_entropy");
+                } break;
+                case CE_ROUTE_EXT: {
+                    struct ggml_tensor * lab = labels;
+                    if (sparse) {
+                        lab = ggml_cast(ctx_results, labels, GGML_TYPE_I32);
+                        opt_ctx->labels_idx[head] = lab;
+                        name(lab, "labels_index");
+                    }
+                    struct ggml_tensor * logits = ggml_is_contiguous(outputs)
+                        ? outputs : ggml_cont(ctx_results, outputs);
+                    loss = ggml_cross_entropy_loss_ext(ctx_results, logits, lab,
+                        has_a ? opt_ctx->alpha_t[head] : nullptr, eps, gamma);
+                    name(loss, "loss_cross_entropy");
+                } break;
+            }
             if (opt_period > 1) {
                 loss = ggml_scale(ctx_results, loss, 1.0f / opt_period);
                 name(loss, "loss_cross_entropy_scaled");
             }
+            *loss_per_datapoint_out = true;
+            break;
+        }
+        case GGML_OPT_LOSS_TYPE_CUSTOM: {
+            // Labels and the user's scalar were created by ggml_opt_init (the
+            // builder is called once, there). The final scale lives in
+            // ctx_results so that the reported loss is statically allocated,
+            // like every built-in loss; it is emitted even for opt_period == 1.
+            labels = opt_ctx->custom_labels[head];
+            GGML_ASSERT(labels && opt_ctx->custom_loss[head]);
+            loss = ggml_scale(ctx_results, opt_ctx->custom_loss[head], 1.0f / opt_period);
+            name(loss, "loss_custom");
             *loss_per_datapoint_out = true;
             break;
         }
@@ -774,6 +968,70 @@ static struct ggml_tensor * build_one_loss(
     return loss;
 }
 
+// Create ctx_static once (no-op if it exists). Split out of ggml_opt_build so
+// that ggml_opt_init can create it early for CUSTOM heads, whose labels must
+// exist before the user's builder runs.
+static void ggml_opt_ctx_static_init(ggml_opt_context_t opt_ctx, bool accumulate, int n_param) {
+    if (opt_ctx->ctx_static) {
+        return;
+    }
+    // The static context is used for:
+    //   - gradients (1 per loss, 1 tensor per param if using gradient accumulation)
+    //   - labels (if using static graphs)
+    //   - loss (if using static graphs, up to 5 tensors)
+    //   - pred (if using static graphs)
+    //   - ncorrect (if using static graphs, 2 tensors).
+    //   - alpha (ggmlR, 1 per head, static or not: it is a constant)
+    // NOTE: optimizer momenta live in ctx_momenta instead, see below.
+    //
+    // Every one of these is per output head, so the per-head costs scale
+    // with n_loss; undersizing here does not degrade gracefully, it aborts
+    // the process from ggml_new_object's GGML_ASSERT(obj_new).
+    const size_t n_loss = opt_ctx->loss_type.size();
+    const size_t tensors_per_param = accumulate ? 1 : 0;
+    // 16 per head (labels, loss chain, pred, ncorrect, ...) plus a small
+    // allowance for the cross-head reduction (scale + add per head).
+    //
+    // The budget is set by the LONGEST loss chain, not the typical one:
+    // MSE needs 5 nodes, but Huber needs 12 and binary cross-entropy 11. A
+    // head using one of those with the old allowance of 9 aborted the
+    // process instead of failing gracefully, so this must be raised
+    // whenever a longer loss chain is added below. (Sparse CE with accuracy:
+    // labels, cast, cont, loss, scale, pred, reshape, ncorrect = 8.)
+    const size_t tensors_const = opt_ctx->static_graphs ? 16*n_loss + 2*n_loss : 0;
+    const size_t tensors_alpha = n_loss;
+    const size_t size_meta = (n_loss + tensors_per_param*n_param + tensors_const + tensors_alpha) * ggml_tensor_overhead();
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ size_meta,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    opt_ctx->ctx_static = ggml_init(params);
+}
+
+// Allocate ctx_static on CPU (last backend) -- it holds labels, loss tensors,
+// results and grad accumulators, whose ops may not be supported on GPU
+// backends -- then upload the constant tensors that live there (alpha). Every
+// path that allocates buf_static must go through here, so the upload can never
+// be skipped or done before the buffer exists.
+// NOTE (test coverage): R always builds with GGML_OPT_BUILD_TYPE_OPT, so only
+// the third call site is exercised by tests; the FORWARD / GRAD sites (build
+// types used by no current caller -- llamaR uses OPT via default params, sd2R
+// does not use ggml-opt) rely on sharing this function.
+static void ggml_opt_alloc_static(ggml_opt_context_t opt_ctx) {
+    GGML_ASSERT(!opt_ctx->buf_static);
+    const int n_backends = ggml_backend_sched_get_n_backends(opt_ctx->backend_sched);
+    opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
+        opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, n_backends - 1));
+    for (size_t i = 0; i < opt_ctx->alpha_t.size(); ++i) {
+        struct ggml_tensor * a = opt_ctx->alpha_t[i];
+        if (a) {
+            GGML_ASSERT(a->buffer && "alpha tensor was not allocated with ctx_static");
+            ggml_backend_tensor_set(a, opt_ctx->focal_alpha[i].data(), 0, ggml_nbytes(a));
+        }
+    }
+}
+
 static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     GGML_ASSERT(opt_ctx->ctx_compute && "no compute context set, either use static graphs or set one with ggml_opt_prepare_alloc");
     GGML_ASSERT((!opt_ctx->static_graphs || opt_ctx->inputs->data) && "when using static graphs the inputs must be allocated statically");
@@ -800,37 +1058,7 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         GGML_ASSERT(!(node->flags & GGML_TENSOR_FLAG_LOSS) && "support for extra loss terms not implemented");
     }
 
-    if (!opt_ctx->ctx_static) {
-        // The static context is used for:
-        //   - gradients (1 per loss, 1 tensor per param if using gradient accumulation)
-        //   - labels (if using static graphs)
-        //   - loss (if using static graphs, up to 5 tensors)
-        //   - pred (if using static graphs)
-        //   - ncorrect (if using static graphs, 2 tensors).
-        // NOTE: optimizer momenta live in ctx_momenta instead, see below.
-        //
-        // Every one of these is per output head, so the per-head costs scale
-        // with n_loss; undersizing here does not degrade gracefully, it aborts
-        // the process from ggml_new_object's GGML_ASSERT(obj_new).
-        const size_t n_loss = opt_ctx->loss_type.size();
-        const size_t tensors_per_param = accumulate ? 1 : 0;
-        // 16 per head (labels, loss chain, pred, ncorrect, ...) plus a small
-        // allowance for the cross-head reduction (scale + add per head).
-        //
-        // The budget is set by the LONGEST loss chain, not the typical one:
-        // MSE needs 5 nodes, but Huber needs 12 and binary cross-entropy 11. A
-        // head using one of those with the old allowance of 9 aborted the
-        // process instead of failing gracefully, so this must be raised
-        // whenever a longer loss chain is added below.
-        const size_t tensors_const = opt_ctx->static_graphs ? 16*n_loss + 2*n_loss : 0;
-        const size_t size_meta = (n_loss + tensors_per_param*n_param + tensors_const) * ggml_tensor_overhead();
-        struct ggml_init_params params = {
-            /*.mem_size   =*/ size_meta,
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        opt_ctx->ctx_static = ggml_init(params);
-    }
+    ggml_opt_ctx_static_init(opt_ctx, accumulate, n_param);
 
     if (need_momenta && !opt_ctx->ctx_momenta) {
         // The momenta context holds the AdamW m/v tensors (2 per param).
@@ -883,6 +1111,7 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     opt_ctx->loss_per_datapoint_head.assign(n_loss, false);
     opt_ctx->pred.assign(n_loss, nullptr);
     opt_ctx->ncorrect.assign(n_loss, nullptr);
+    opt_ctx->labels_idx.assign(n_loss, nullptr);
 
     for (size_t i = 0; i < n_loss; ++i) {
         // Single-head models keep the original node names ("labels", "loss_mean", ...)
@@ -890,7 +1119,7 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         const std::string suffix = n_loss == 1 ? "" : "_" + std::to_string(i);
 
         bool per_datapoint = false;
-        opt_ctx->losses[i] = build_one_loss(
+        opt_ctx->losses[i] = build_one_loss(opt_ctx, i,
             ctx_results, opt_ctx->outputs[i], opt_ctx->loss_type[i], opt_ctx->opt_period,
             opt_ctx->loss_mask_ne0, suffix,
             &opt_ctx->labels[i], &opt_ctx->loss_weights[i], &per_datapoint);
@@ -933,7 +1162,8 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     ggml_build_forward_expand(opt_ctx->gf, opt_ctx->loss);
 
     for (size_t i = 0; i < n_loss; ++i) {
-        if (opt_ctx->loss_type[i] != GGML_OPT_LOSS_TYPE_CROSS_ENTROPY) {
+        const bool sparse = opt_ctx->loss_type[i] == GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY;
+        if (opt_ctx->loss_type[i] != GGML_OPT_LOSS_TYPE_CROSS_ENTROPY && !sparse) {
             continue;
         }
         const std::string suffix = n_loss == 1 ? "" : "_" + std::to_string(i);
@@ -943,8 +1173,21 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         ggml_set_output(opt_ctx->pred[i]);
         ggml_build_forward_expand(opt_ctx->gf, opt_ctx->pred[i]);
 
-        opt_ctx->ncorrect[i] = ggml_count_equal(ctx_results, opt_ctx->pred[i],
-            ggml_argmax(ctx_results, opt_ctx->labels[i]));
+        // Dense: argmax of the label row. Sparse: the label already is the
+        // index -- compared directly, through the I32 cast node the loss
+        // already uses (sparse heads always take the EXT route). An
+        // out-of-range label never equals a
+        // prediction, so it counts as wrong; the R API rejects such labels
+        // before they reach the dataset.
+        struct ggml_tensor * truth;
+        if (sparse) {
+            struct ggml_tensor * idx = opt_ctx->labels_idx[i];
+            GGML_ASSERT(idx && idx->type == GGML_TYPE_I32);
+            truth = ggml_reshape_1d(ctx_results, idx, ggml_nelements(idx));
+        } else {
+            truth = ggml_argmax(ctx_results, opt_ctx->labels[i]);
+        }
+        opt_ctx->ncorrect[i] = ggml_count_equal(ctx_results, opt_ctx->pred[i], truth);
         ggml_set_name(opt_ctx->ncorrect[i], ("ncorrect" + suffix).c_str());
         ggml_set_output(opt_ctx->ncorrect[i]);
         ggml_build_forward_expand(opt_ctx->gf, opt_ctx->ncorrect[i]);
@@ -955,11 +1198,7 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
             return;
         }
     } else if (opt_ctx->build_type_alloc == GGML_OPT_BUILD_TYPE_FORWARD) {
-        // Allocate ctx_static on CPU (last backend) — contains loss/labels/results
-        // which may use ops not supported on GPU backends (e.g. CROSS_ENTROPY_LOSS on Vulkan)
-        const int n_backends = ggml_backend_sched_get_n_backends(opt_ctx->backend_sched);
-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
-            opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, n_backends - 1));
+        ggml_opt_alloc_static(opt_ctx);
         return;
     }
 
@@ -980,14 +1219,17 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         if (need_momenta && opt_ctx->build_type_alloc >= GGML_OPT_BUILD_TYPE_OPT) {
             opt_ctx->grad_m.resize(n_nodes);
             opt_ctx->grad_v.resize(n_nodes);
+            opt_ctx->momenta_param.resize(n_nodes);
             for (int i = 0; i < n_nodes; ++i) {
                 ggml_tensor * node = opt_ctx->gf->nodes[i];
                 if (node->flags & GGML_TENSOR_FLAG_PARAM) {
                     opt_ctx->grad_m[i] = ggml_new_tensor(opt_ctx->ctx_momenta, GGML_TYPE_F32, GGML_MAX_DIMS, node->ne);
                     opt_ctx->grad_v[i] = ggml_new_tensor(opt_ctx->ctx_momenta, GGML_TYPE_F32, GGML_MAX_DIMS, node->ne);
+                    opt_ctx->momenta_param[i] = node;
                 } else {
                     opt_ctx->grad_m[i] = nullptr;
                     opt_ctx->grad_v[i] = nullptr;
+                    opt_ctx->momenta_param[i] = nullptr;
                 }
             }
         }
@@ -1002,9 +1244,7 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
             return;
         }
     } else if (opt_ctx->build_type_alloc == GGML_OPT_BUILD_TYPE_GRAD) {
-        // Allocate ctx_static on CPU (last backend) — contains grad accumulators + loss tensors
-        const int n_backends = ggml_backend_sched_get_n_backends(opt_ctx->backend_sched);
-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, n_backends - 1));
+        ggml_opt_alloc_static(opt_ctx);
         ggml_graph_reset(opt_ctx->gb_grad);
     }
 
@@ -1115,14 +1355,118 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     }
 
     if (!opt_ctx->buf_static) {
-        // Allocate ctx_static on CPU (last backend) — contains grad accumulators, loss tensors
-        const int n_backends = ggml_backend_sched_get_n_backends(opt_ctx->backend_sched);
-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
-            opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, n_backends - 1));
+        ggml_opt_alloc_static(opt_ctx);
         ggml_graph_reset(opt_ctx->gb_opt);
     }
 
     opt_ctx->buf_cpu = ggml_backend_alloc_ctx_tensors_from_buft(opt_ctx->ctx_cpu, ggml_backend_cpu_buffer_type());
+}
+
+// ggmlR: reason for the last soft failure of ggml_opt_init on this thread.
+// Soft failures (return NULL after ggml_opt_free) replace GGML_ASSERT for every
+// check on the ggmlR loss extensions: in this package GGML_ASSERT is an R error,
+// i.e. a longjmp, and it must never cross these C++ frames.
+static thread_local std::string g_opt_init_error;
+
+const char * ggml_opt_init_last_error(void) {
+    return g_opt_init_error.c_str();
+}
+
+static bool ggml_opt_init_fail(const std::string & msg) {
+    g_opt_init_error = msg;
+    return false;
+}
+
+// ggmlR: run the custom loss builders, once per CUSTOM head, at init.
+//
+// Labels go to ctx_static (statically allocated, filled from the dataset like
+// any built-in loss's labels). The builder gets ctx_custom: metadata only, no
+// buffer -- its nodes are allocated by the scheduler like every other node of
+// gf, so they keep memory reuse. Its size is n_custom * custom_max_nodes
+// tensors (ggml_tensor_overhead() already counts GGML_OBJECT_SIZE +
+// GGML_TENSOR_SIZE); a builder that goes past it trips ggml's own context
+// check, an R error raised INSIDE the builder's R_tryEvalSilent on the R side,
+// so it never unwinds through this function. Every check below is a soft
+// failure (false + ggml_opt_init_last_error()).
+static bool ggml_opt_init_custom(ggml_opt_context_t opt_ctx, size_t n_custom) {
+    const bool accumulate = opt_ctx->build_type_alloc >= GGML_OPT_BUILD_TYPE_GRAD &&
+        !(opt_ctx->static_graphs && opt_ctx->build_type_alloc == GGML_OPT_BUILD_TYPE_OPT && opt_ctx->opt_period == 1);
+    int n_param = 0;
+    for (int i = 0; i < opt_ctx->gf->n_nodes; ++i) {
+        if (opt_ctx->gf->nodes[i]->flags & GGML_TENSOR_FLAG_PARAM) {
+            n_param++;
+        }
+    }
+    ggml_opt_ctx_static_init(opt_ctx, accumulate, n_param);
+
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ n_custom * size_t(opt_ctx->custom_max_nodes) * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    opt_ctx->ctx_custom = ggml_init(params);
+
+    const size_t n_heads = opt_ctx->loss_type.size();
+    for (size_t i = 0; i < n_heads; ++i) {
+        if (opt_ctx->loss_type[i] != GGML_OPT_LOSS_TYPE_CUSTOM) {
+            continue;
+        }
+        const std::string suffix = n_heads == 1 ? "" : "_" + std::to_string(i);
+        const std::string head   = "custom loss (output head " + std::to_string(i + 1) + "): ";
+
+        struct ggml_tensor * labels = ggml_dup_tensor(opt_ctx->ctx_static, opt_ctx->outputs[i]);
+        ggml_set_input(labels);
+        ggml_set_name(labels, ("labels" + suffix).c_str());
+        opt_ctx->custom_labels[i] = labels;
+
+        // Tensors that existed before this head's builder ran.
+        struct ggml_tensor * last_before = nullptr;
+        for (struct ggml_tensor * t = ggml_get_first_tensor(opt_ctx->ctx_custom); t;
+             t = ggml_get_next_tensor(opt_ctx->ctx_custom, t)) {
+            last_before = t;
+        }
+
+        struct ggml_tensor * loss = opt_ctx->custom_build(
+            opt_ctx->ctx_custom, opt_ctx->outputs[i], labels, int64_t(i), opt_ctx->custom_build_ud);
+        if (!loss) {
+            return ggml_opt_init_fail(head + "the builder failed");
+        }
+
+        // Check what this head's builder created.
+        bool    found = false;
+        int64_t n_new = 0;
+        for (struct ggml_tensor * t = last_before ? ggml_get_next_tensor(opt_ctx->ctx_custom, last_before)
+                                                  : ggml_get_first_tensor(opt_ctx->ctx_custom);
+             t; t = ggml_get_next_tensor(opt_ctx->ctx_custom, t)) {
+            n_new++;
+            found = found || t == loss;
+            // A leaf created in a buffer-less context would have no data.
+            if (t->op == GGML_OP_NONE && !t->view_src) {
+                return ggml_opt_init_fail(head +
+                    "the loss function may only apply ops; it cannot create constant/leaf tensors "
+                    "(they would have no data). Pass scalar constants as op arguments instead: "
+                    "ggml_scale(x, s) for x*s, ggml_scale_bias(x, s, b) for x*s + b -- e.g. an "
+                    "epsilon before a log: ggml_log(ggml_scale_bias(p, 1 - 2*eps, eps)). "
+                    "Tensor-valued constants have to come in through the labels. "
+                    "(ggml_clamp is no substitute: it has no backward pass.)");
+            }
+        }
+        if (n_new > opt_ctx->custom_max_nodes) {
+            return ggml_opt_init_fail(head + "the loss function created " + std::to_string(n_new) +
+                " tensors, more than custom_max_nodes = " + std::to_string(opt_ctx->custom_max_nodes) +
+                "; raise custom_max_nodes");
+        }
+        if (!found) {
+            return ggml_opt_init_fail(head +
+                "the loss function must return a tensor created in the context it was given");
+        }
+        if (!ggml_is_scalar(loss) || loss->type != GGML_TYPE_F32) {
+            return ggml_opt_init_fail(head + "the loss function must return a scalar F32 tensor");
+        }
+        ggml_format_name(loss, "loss_custom_user%s", suffix.c_str());
+        opt_ctx->custom_loss[i] = loss;
+    }
+    return true;
 }
 
 ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
@@ -1162,7 +1506,100 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
 
     GGML_ASSERT(result->opt_period >= 1);
 
-    result->static_graphs = result->ctx_compute;
+    // ggmlR: per-head loss-extension parameters, copied and validated here so
+    // that a bad value fails at init with a clear message, never in a kernel.
+    // Every failure below is soft (NULL + ggml_opt_init_last_error()), never a
+    // GGML_ASSERT: see g_opt_init_error. Array lengths cannot be checked in C:
+    // each array must hold n_heads values.
+    g_opt_init_error.clear();
+    const size_t n_heads = result->loss_type.size();
+    result->label_smoothing.assign(n_heads, 0.0f);
+    result->focal_gamma.assign(n_heads, 0.0f);
+    result->focal_alpha.assign(n_heads, std::vector<float>());
+    result->alpha_t.assign(n_heads, nullptr);
+    result->custom_labels.assign(n_heads, nullptr);
+    result->custom_loss.assign(n_heads, nullptr);
+    result->custom_build     = params.custom_build;
+    result->custom_build_ud  = params.custom_build_ud;
+    result->custom_max_nodes = params.custom_max_nodes > 0 ? params.custom_max_nodes : 256;
+    result->static_graphs    = result->ctx_compute;
+
+    size_t n_custom = 0;
+    auto validate = [&]() -> bool {
+        for (size_t i = 0; i < n_heads; ++i) {
+            const std::string head = "output head " + std::to_string(i + 1) + ": ";
+            const enum ggml_opt_loss_type lt = result->loss_type[i];
+            const bool is_ce = lt == GGML_OPT_LOSS_TYPE_CROSS_ENTROPY ||
+                               lt == GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY;
+            if (lt == GGML_OPT_LOSS_TYPE_CUSTOM) {
+                n_custom++;
+            }
+            if (params.label_smoothing) {
+                const float eps = params.label_smoothing[i];
+                if (!(std::isfinite(eps) && eps >= 0.0f && eps < 1.0f)) {
+                    return ggml_opt_init_fail(head + "label_smoothing must be finite and in [0, 1)");
+                }
+                if (!is_ce && eps != 0.0f) {
+                    return ggml_opt_init_fail(head + "label_smoothing applies to cross-entropy heads only");
+                }
+                result->label_smoothing[i] = eps;
+            }
+            if (params.focal_gamma) {
+                const float gamma = params.focal_gamma[i];
+                if (!(std::isfinite(gamma) && gamma >= 0.0f)) {
+                    return ggml_opt_init_fail(head + "focal_gamma must be finite and >= 0");
+                }
+                if (!is_ce && gamma != 0.0f) {
+                    return ggml_opt_init_fail(head + "focal_gamma applies to cross-entropy heads only");
+                }
+                result->focal_gamma[i] = gamma;
+            }
+            if (params.focal_alpha && params.focal_alpha[i]) {
+                if (!is_ce) {
+                    return ggml_opt_init_fail(head + "focal_alpha applies to cross-entropy heads only");
+                }
+                if (!params.focal_alpha_n || params.focal_alpha_n[i] <= 0) {
+                    return ggml_opt_init_fail(head + "focal_alpha needs its length in focal_alpha_n");
+                }
+                const float * a = params.focal_alpha[i];
+                const int64_t n = params.focal_alpha_n[i];
+                for (int64_t c = 0; c < n; ++c) {
+                    if (!(std::isfinite(a[c]) && a[c] >= 0.0f)) {
+                        return ggml_opt_init_fail(head + "focal_alpha values must be finite and >= 0");
+                    }
+                }
+                result->focal_alpha[i].assign(a, a + n);
+            }
+        }
+        if (n_custom > 0 && !result->custom_build) {
+            return ggml_opt_init_fail("CUSTOM loss heads need ggml_opt_params::custom_build");
+        }
+        if (n_custom > 0 && !result->static_graphs) {
+            return ggml_opt_init_fail("CUSTOM loss heads require static graphs (set ctx_compute/inputs/outputs)");
+        }
+        // Checks against the outputs: static graphs only (dynamic graphs get
+        // their outputs later; build_one_loss keeps asserts for that path).
+        if (result->static_graphs && result->outputs.size() == n_heads) {
+            for (size_t i = 0; i < n_heads; ++i) {
+                const std::string head = "output head " + std::to_string(i + 1) + ": ";
+                const int64_t C = result->outputs[i]->ne[0];
+                if (!result->focal_alpha[i].empty() && int64_t(result->focal_alpha[i].size()) != C) {
+                    return ggml_opt_init_fail(head + "focal_alpha has " +
+                        std::to_string(result->focal_alpha[i].size()) +
+                        " values but the number of classes (ne[0] of the output) is " + std::to_string(C));
+                }
+                if (result->loss_type[i] == GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY && C > (int64_t(1) << 24)) {
+                    return ggml_opt_init_fail(head +
+                        "sparse cross-entropy supports at most 2^24 classes (labels are stored as F32 indices)");
+                }
+            }
+        }
+        return true;
+    };
+    if (!validate()) {
+        ggml_opt_free(result);
+        return nullptr;
+    }
 
     if (!result->static_graphs) {
         GGML_ASSERT(!result->inputs);
@@ -1173,9 +1610,17 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     GGML_ASSERT(result->inputs);
     GGML_ASSERT(result->outputs.size() == result->loss_type.size());
 
-    result->gf = ggml_new_graph_custom(result->ctx_compute, GGML_DEFAULT_GRAPH_SIZE, /*grads =*/ true); // Forward pass.
+    // CUSTOM heads add up to custom_max_nodes forward nodes each; reserve
+    // 8x that in the graph for their backward pass and the optimizer step.
+    const size_t graph_size = GGML_DEFAULT_GRAPH_SIZE + 8 * n_custom * size_t(result->custom_max_nodes);
+    result->gf = ggml_new_graph_custom(result->ctx_compute, graph_size, /*grads =*/ true); // Forward pass.
     for (struct ggml_tensor * out : result->outputs) {
         ggml_build_forward_expand(result->gf, out);
+    }
+
+    if (n_custom > 0 && !ggml_opt_init_custom(result, n_custom)) {
+        ggml_opt_free(result);
+        return nullptr;
     }
 
     ggml_opt_build(result);
@@ -1191,6 +1636,7 @@ void ggml_opt_free(ggml_opt_context_t opt_ctx) {
     ggml_backend_buffer_free(opt_ctx->buf_momenta);
     ggml_backend_buffer_free(opt_ctx->buf_cpu);
     ggml_free(opt_ctx->ctx_static);
+    ggml_free(opt_ctx->ctx_custom);
     ggml_free(opt_ctx->ctx_momenta);
     ggml_free(opt_ctx->ctx_cpu);
     ggml_free(opt_ctx->ctx_copy);
@@ -1228,6 +1674,10 @@ struct ggml_tensor * ggml_opt_graph_tensor(ggml_opt_context_t opt_ctx, const cha
         return nullptr;
     }
     return ggml_graph_get_tensor(opt_ctx->allocated_graph_copy, name);
+}
+
+int ggml_opt_graph_n_nodes(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->allocated_graph_copy ? ggml_graph_n_nodes(opt_ctx->allocated_graph_copy) : -1;
 }
 
 struct ggml_tensor * ggml_opt_inputs(ggml_opt_context_t opt_ctx) {
@@ -1315,6 +1765,64 @@ void ggml_opt_set_labels_offs(ggml_opt_context_t opt_ctx, int64_t n_loss, const 
 
 struct ggml_tensor * ggml_opt_grad_acc(ggml_opt_context_t opt_ctx, struct ggml_tensor * node) {
     return ggml_graph_get_grad_acc(opt_ctx->gb_opt, node);
+}
+
+// DIVERGENCE from upstream (ggmlR): optimizer state access for checkpoint and
+// resume (ggml_trainer()'s $opt_state() / $set_opt_state()). Upstream exposes
+// neither the AdamW moments nor the bias-correction counter.
+//
+// Ready = the optimizer graph exists and, for AdamW, so does the momenta
+// buffer. Under static graphs both are made in ggml_opt_init(); a non-static
+// context rebuilds its graphs per step and is refused.
+bool ggml_opt_state_ready(ggml_opt_context_t opt_ctx) {
+    if (!opt_ctx->static_graphs || opt_ctx->gb_opt == nullptr) {
+        return false;
+    }
+    if (opt_ctx->optimizer == GGML_OPT_OPTIMIZER_TYPE_ADAMW) {
+        return opt_ctx->buf_momenta != nullptr &&
+            opt_ctx->momenta_param.size() == opt_ctx->grad_m.size();
+    }
+    return true;
+}
+
+int64_t ggml_opt_get_iter(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->iter;
+}
+
+bool ggml_opt_set_iter(ggml_opt_context_t opt_ctx, int64_t iter) {
+    if (!ggml_opt_state_ready(opt_ctx) || iter < 1) {
+        return false;
+    }
+    opt_ctx->iter = iter;
+    return true;
+}
+
+int32_t ggml_opt_get_opt_i(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->opt_i;
+}
+
+int64_t ggml_opt_n_momenta(ggml_opt_context_t opt_ctx) {
+    if (!ggml_opt_state_ready(opt_ctx)) {
+        return 0;
+    }
+    return (int64_t) opt_ctx->grad_m.size();
+}
+
+bool ggml_opt_momenta(ggml_opt_context_t opt_ctx, int64_t i,
+        struct ggml_tensor ** param, struct ggml_tensor ** m, struct ggml_tensor ** v) {
+    *param = nullptr;
+    *m     = nullptr;
+    *v     = nullptr;
+    if (!ggml_opt_state_ready(opt_ctx) || i < 0 || i >= (int64_t) opt_ctx->grad_m.size()) {
+        return false;
+    }
+    if (opt_ctx->grad_m[i] == nullptr) {
+        return false; // not a parameter: explicit skip
+    }
+    *param = opt_ctx->momenta_param[i];
+    *m     = opt_ctx->grad_m[i];
+    *v     = opt_ctx->grad_v[i];
+    return true;
 }
 
 // ====== Optimization Result ======

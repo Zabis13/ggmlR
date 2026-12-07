@@ -2634,6 +2634,7 @@ struct vk_op_ssm_scan_back_push_constants {
     uint32_t nh, nr, ng, nt, ns;
     uint32_t d_s_off, d_x_off, d_dt_off, d_A_off, d_B_off, d_C_off;
     uint32_t g_s_off;
+    uint32_t K;           // state snapshot slots in the forward result (>= 1)
 };
 
 // ggmlR extension: GGML_OP_OUT_PROD on the GPU (no upstream Vulkan shader).

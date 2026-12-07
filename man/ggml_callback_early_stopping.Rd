@@ -8,7 +8,8 @@ ggml_callback_early_stopping(
   monitor = "val_loss",
   patience = 5,
   min_delta = 0,
-  mode = "auto"
+  mode = "auto",
+  restore_best_weights = FALSE
 )
 }
 \arguments{
@@ -19,15 +20,37 @@ ggml_callback_early_stopping(
 \item{min_delta}{Minimum change to qualify as improvement}
 
 \item{mode}{"min" (lower is better) or "max" (higher is better). "auto" infers from monitor name.}
+
+\item{restore_best_weights}{If \code{TRUE}, keep a copy of the weights of
+the best epoch (in host memory -- one more copy of the weights, never on
+the GPU) and put them back when training ends, whether it stopped early
+or ran all its epochs. Default \code{FALSE}, as in Keras: the model keeps
+the weights of the \emph{last} epoch. Works with \code{ggml_fit()}, not with
+the low-level \code{ggml_fit_opt()} family.}
 }
 \value{
-List with on_train_begin and on_epoch_end functions; the state resets at the start of every fit
+List with on_train_begin, on_epoch_end and on_train_end functions;
+  the state resets at the start of every fit
 }
 \description{
 Stops training when the monitored metric does not improve.
 }
+\details{
+The best epoch is the one with the best value of \code{monitor}
+  (by \code{min_delta}); \code{cb$best_epoch()} and \code{cb$best()} report
+  it after the fit, \code{cb$stopped_epoch()} the epoch training stopped at
+  (0 if it did not stop). When training stops early without
+  \code{restore_best_weights}, a message names the best epoch, since the
+  returned weights are those of the last one.
+
+  The callback's state (best value, patience counter and, with
+  \code{restore_best_weights}, the best weights) is saved in a checkpoint by
+  \code{\link{ggml_callback_model_checkpoint}} and restored on resume.
+}
 \seealso{
 Other callbacks: 
+\code{\link{ggml_callback_cost_tracker}()},
+\code{\link{ggml_callback_model_checkpoint}()},
 \code{\link{ggml_schedule_cosine_decay}()},
 \code{\link{ggml_schedule_cyclic}()},
 \code{\link{ggml_schedule_decay_expo}()},

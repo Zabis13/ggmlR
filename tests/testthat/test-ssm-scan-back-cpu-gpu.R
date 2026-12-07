@@ -11,9 +11,9 @@
 # Sizes the Vulkan shader accepts: d_state must be 128 or 256, and the scan
 # must be Mamba-2 (A of shape [1, n_head]).
 sb_dims <- function(d_state = 128L, head_dim = 4L, n_head = 2L,
-                    n_tok = 3L, n_seqs = 1L) {
+                    n_tok = 3L, n_seqs = 1L, K = 1L) {
   list(d_state = d_state, head_dim = head_dim, n_head = n_head,
-       n_tok = n_tok, n_seqs = n_seqs)
+       n_tok = n_tok, n_seqs = n_seqs, K = K)
 }
 
 sb_inputs <- function(d, seed = 5L) {
@@ -25,9 +25,10 @@ sb_inputs <- function(d, seed = 5L) {
     A   = -runif(d$n_head, 0.2, 1.0),
     B   = runif(d$d_state * d$n_tok * d$n_seqs, -0.5, 0.5),
     C   = runif(d$d_state * d$n_tok * d$n_seqs, -0.5, 0.5),
-    # Gradient w.r.t. the packed forward result: outputs then final states.
+    # Gradient w.r.t. the packed forward result: outputs, then K state
+    # snapshot slots (slot 0 = final states).
     g   = runif(d$head_dim * d$n_head * d$n_tok * d$n_seqs +
-                d$d_state * d$head_dim * d$n_head * d$n_seqs, -1, 1)
+                d$K * d$d_state * d$head_dim * d$n_head * d$n_seqs, -1, 1)
   )
 }
 
@@ -121,7 +122,7 @@ sb_loss <- function(d, inp, par_name, par_value) {
   t_C  <- ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d$d_state, 1L, d$n_tok, d$n_seqs)
   t_id <- ggml_new_tensor_1d(ctx, GGML_TYPE_I32, d$n_seqs)
 
-  out <- ggml_ssm_scan(ctx, t_s, t_x, t_dt, t_A, t_B, t_C, t_id)
+  out <- ggml_ssm_scan(ctx, t_s, t_x, t_dt, t_A, t_B, t_C, t_id, K = d$K)
   ggml_set_output(out)
   graph <- ggml_build_forward_expand(ctx, out)
 
@@ -222,4 +223,90 @@ test_that("an unsupported d_state falls back to the CPU", {
 
   expect_equal(gpu$where, "CPU")
   expect_equal(gpu$data, cpu$data, tolerance = 1e-5)
+})
+
+# ---------------------------------------------------------------------------
+# K > 1: gradients through the state snapshots
+#
+# Slot k of the forward result holds the state k tokens before the end, so its
+# gradient joins the backward carry at token nt-1-k. Slots older than the
+# sequence (k >= nt) are never written by the forward and get no gradient.
+# Numeric checks keep K <= n_tok: an unwritten slot holds whatever the buffer
+# had, which would leak into sum(result * g).
+# ---------------------------------------------------------------------------
+
+# The packed gradient with every snapshot slot except slot 0 zeroed.
+sb_zero_snapshots <- function(d, g) {
+  n_y   <- d$head_dim * d$n_head * d$n_tok * d$n_seqs
+  n_blk <- d$d_state * d$head_dim * d$n_head * d$n_seqs
+  if (d$K > 1L) g[n_y + n_blk + seq_len((d$K - 1L) * n_blk)] <- 0
+  g
+}
+
+test_that("ssm_scan_back with K > 1 matches a numeric gradient (CPU)", {
+  for (K in c(2L, 4L)) {
+    d   <- sb_dims(head_dim = 2L, n_head = 2L, n_tok = 4L, n_seqs = 2L, K = K)
+    inp <- sb_inputs(d, seed = 11L + K)
+    got <- sb_split(run_scan_back(d, inp, gpu = FALSE)$data, d)
+
+    for (nm in c("s0", "dt", "A", "B", "C", "x")) {
+      key <- switch(nm, s0 = "d_s", dt = "d_dt", A = "d_A", B = "d_B",
+                    C = "d_C", x = "d_x")
+      n   <- length(inp[[nm]])
+      idx <- unique(round(seq(1, n, length.out = min(6, n))))
+      expect_equal(got[[key]][idx], sb_numeric_grad(d, inp, nm, idx),
+                   tolerance = 1e-2,
+                   info = sprintf("K=%d, gradient w.r.t. %s", K, nm))
+    }
+  }
+})
+
+test_that("ssm_scan_back: zero snapshot gradients reproduce K = 1 exactly", {
+  d1  <- sb_dims(head_dim = 2L, n_head = 2L, n_tok = 5L, n_seqs = 2L, K = 1L)
+  d3  <- d1; d3$K <- 3L
+  inp3 <- sb_inputs(d3, seed = 21L)
+  inp3$g <- sb_zero_snapshots(d3, inp3$g)
+  inp1 <- inp3
+  n_y   <- d1$head_dim * d1$n_head * d1$n_tok * d1$n_seqs
+  n_blk <- d1$d_state * d1$head_dim * d1$n_head * d1$n_seqs
+  inp1$g <- inp3$g[seq_len(n_y + n_blk)]
+
+  expect_identical(run_scan_back(d3, inp3, gpu = FALSE)$data,
+                   run_scan_back(d1, inp1, gpu = FALSE)$data)
+})
+
+test_that("ssm_scan_back: slots older than the sequence get no gradient", {
+  # K = 6 over 3 tokens: slots 3..5 are never written, so their gradient is
+  # ignored -- the result equals K = 3 with the same first three slots.
+  d6 <- sb_dims(head_dim = 2L, n_head = 2L, n_tok = 3L, n_seqs = 2L, K = 6L)
+  d3 <- d6; d3$K <- 3L
+  inp6 <- sb_inputs(d6, seed = 31L)
+  inp3 <- inp6
+  n_y   <- d6$head_dim * d6$n_head * d6$n_tok * d6$n_seqs
+  n_blk <- d6$d_state * d6$head_dim * d6$n_head * d6$n_seqs
+  inp3$g <- inp6$g[seq_len(n_y + 3L * n_blk)]
+
+  expect_identical(run_scan_back(d6, inp6, gpu = FALSE)$data,
+                   run_scan_back(d3, inp3, gpu = FALSE)$data)
+})
+
+test_that("ssm_scan_back with K > 1 agrees between CPU and Vulkan", {
+  skip_if_not(ggml_vulkan_available(), "Vulkan not available")
+  skip_if(ggml_vulkan_device_count() == 0, "No Vulkan devices found")
+
+  shapes <- list(
+    sb_dims(d_state = 128L, head_dim = 4L, n_head = 2L, n_tok = 5L, n_seqs = 1L, K = 2L),
+    sb_dims(d_state = 128L, head_dim = 4L, n_head = 2L, n_tok = 4L, n_seqs = 3L, K = 4L),
+    sb_dims(d_state = 256L, head_dim = 2L, n_head = 2L, n_tok = 3L, n_seqs = 2L, K = 6L),
+    sb_dims(d_state = 128L, head_dim = 8L, n_head = 4L, n_tok = 9L, n_seqs = 2L, K = 3L)
+  )
+  for (d in shapes) {
+    inp <- sb_inputs(d, seed = d$K * 7L + d$n_tok)
+    cpu <- run_scan_back(d, inp, gpu = FALSE)
+    gpu <- run_scan_back(d, inp, gpu = TRUE)
+    lbl <- sprintf("d_state=%d head_dim=%d n_head=%d n_tok=%d n_seqs=%d K=%d",
+                   d$d_state, d$head_dim, d$n_head, d$n_tok, d$n_seqs, d$K)
+    expect_equal(gpu$where, "Vulkan0", info = lbl)
+    expect_equal(gpu$data, cpu$data, tolerance = 1e-4, info = lbl)
+  }
 })

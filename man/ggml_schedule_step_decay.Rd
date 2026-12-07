@@ -19,7 +19,9 @@ Reduces LR by a factor every `step_size` epochs.
 }
 \seealso{
 Other callbacks: 
+\code{\link{ggml_callback_cost_tracker}()},
 \code{\link{ggml_callback_early_stopping}()},
+\code{\link{ggml_callback_model_checkpoint}()},
 \code{\link{ggml_schedule_cosine_decay}()},
 \code{\link{ggml_schedule_cyclic}()},
 \code{\link{ggml_schedule_decay_expo}()},

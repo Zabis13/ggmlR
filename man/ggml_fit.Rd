@@ -20,10 +20,12 @@
   callbacks = list(),
   class_weight = NULL,
   sample_weight = NULL,
+  augment = NULL,
+  generator = NULL,
   ...
 )
 
-ggml_fit(model, ...)
+ggml_fit(model, ..., resume = NULL)
 
 \method{ggml_fit}{ggml_sequential_model}(model, ...)
 
@@ -38,7 +40,10 @@ ggml_fit(model, ...)
 
 \item{epochs}{Number of training epochs (default: 1).}
 
-\item{batch_size}{Batch size (default: 32).}
+\item{batch_size}{Batch size (default: 32). The graph is built for exactly
+this many samples, so only whole batches are trained: a remainder that
+does not fill a last batch is dropped (with a message when
+\code{verbose > 0}).}
 
 \item{validation_split}{Fraction of data for validation (default: 0).}
 
@@ -49,7 +54,12 @@ ggml_fit(model, ...)
 \item{shuffle}{Shuffle the data (default \code{TRUE}).  The dataset is
 shuffled once before the train/validation split, then the training portion
 is reshuffled each epoch while the validation portion stays fixed.  Set to
-\code{FALSE} for time series or exactly reproducible runs.}
+\code{FALSE} for time series or exactly reproducible runs.
+Functional models: a single-input model shuffles inside ggml's optimizer
+with its own C generator (seeded from R's RNG at the first shuffle), a
+multi-input model in R with \code{sample()}. Both follow
+\code{set.seed()}, but the same seed gives different orders on the two
+paths.}
 
 \item{callbacks}{List of callback objects, e.g.
   \code{\link{ggml_callback_early_stopping}} or an LR scheduler.  Each is a
@@ -76,7 +86,20 @@ same rules as for sequential models (see \code{class_weight} and
 \code{sample_weight} above). Functional models: one trained output only;
 weighted \code{mean_squared_error} needs a single-input model.}
 
+\item{generator}{Functional models: a function of no arguments yielding one
+batch, or \code{NULL} when exhausted, instead of \code{x}/\code{y}. A batch
+is \code{list(inputs = list(x1, x2, ...), labels = list(y1, y2, ...))} or,
+for one input and one output, \code{list(x, y)}; data in the same R layout
+as \code{x}/\code{y}. Labels are matched to the outputs by name when named
+and by position otherwise, and every output needs one. Forwarded to
+\code{\link{ggml_fit_generator}} with \code{...}; see there for the full
+contract.}
+
 \item{...}{Arguments passed to the appropriate implementation.}
+
+\item{resume}{Path to a checkpoint written by
+\code{\link{ggml_callback_model_checkpoint}}: continue that run. See the
+section \emph{Resuming}.}
 }
 \value{
 For Sequential models: the trained model (invisibly).
@@ -135,6 +158,27 @@ delegates to the low-level optimizer loop (\code{ggml_fit_opt}).
     \code{validation_split}, \code{validation_data}, \code{class_weight}
     and \code{sample_weight} -- are rejected rather than ignored, and
     \code{shuffle} is inert because the generator owns its own order.}
+  \item{augment}{Image models only (\code{input_shape = c(H, W, C)}, data
+    \code{[N, H, W, C]}): a \code{function(x)} of an array
+    \code{[N, H, W, C]} returning an array of the same shape and storage
+    mode, e.g. \code{\link{ggml_augmenter}} of \code{\link{ggml_augment_flip}},
+    \code{\link{ggml_augment_crop}}, \code{\link{ggml_augment_rotate}}.
+    Before every epoch it is applied to the original training rows -- never
+    to the validation part, and never to the previous epoch's result -- and
+    the dataset is rewritten. The split itself is made once. So each image
+    gets a fresh transform once per epoch rather than per batch; for flips
+    and crops that is the same thing, since an image is seen once per
+    epoch. Random numbers come from R's RNG, augment first and then the
+    dropout masks, so \code{set.seed()} reproduces a run, and the first
+    \code{k} epochs do not depend on \code{epochs}. Memory: during the
+    rewrite the training part exists twice more (the slice in R layout and
+    its augmented copy) plus one new copy of all the data for the upload;
+    the copies are released right after the upload. Time: for 50000 images
+    of 32 x 32 x 3 the rewrite with crop + flip takes about 5 s per epoch on
+    a desktop CPU (\code{inst/scripts/bench_augment.R}). For a functional model
+    with several inputs only the first input is augmented, and it must be
+    the image. With a
+    \code{generator}, augment inside the generator instead.}
 }
 
 \strong{Low-level (optimizer loop):}
@@ -154,6 +198,33 @@ delegates to the low-level optimizer loop (\code{ggml_fit_opt}).
   \item{silent}{Suppress output (default: FALSE)}
 }
 }
+\section{Resuming}{
+
+\code{ggml_fit(model, x, y, epochs = E, callbacks = cbs, resume = path)}
+continues the run that wrote the checkpoint, from the epoch after the saved
+one up to \code{E} -- \code{epochs} is the \emph{total}, as in the first
+run. \code{model} is a freshly compiled model of the same architecture;
+pass the same data, batch size, validation settings and callbacks list as
+the first run (the same callbacks in the same order: their states are
+restored by position).
+
+Restored: the weights, the optimizer state (Adam moments, step counter,
+learning rate), the history (the returned history covers all epochs), the
+callbacks' states (early stopping's best value and patience counter, LR
+schedules, the checkpoint callback's own), R's RNG state
+(\code{.Random.seed}), and the data order (the shuffle RNG of the dataset
+and its permutation, or the sample order of the multi-input path). With
+in-memory data an interrupted and resumed run then gives the same result as
+an uninterrupted one on the CPU, bit for bit. A checkpoint written without
+optimizer state (\code{save_optimizer = FALSE}) resumes with a fresh
+optimizer, and a warning.
+
+Not restored: the state of a \code{generator} -- the order of its batches
+is its own -- and of user callbacks without \code{get_state()}. Such a run
+continues, but may differ from an uninterrupted one. On a GPU the result
+matches to floating-point reproducibility of the backend, not bit for bit.
+}
+
 \examples{
 \donttest{
 ggml_set_n_threads(1L)  # deterministic, single OpenMP pool

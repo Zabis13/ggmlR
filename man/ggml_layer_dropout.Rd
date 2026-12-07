@@ -18,7 +18,7 @@ ggml_layer_dropout(
 \item{rate}{Dropout rate in \code{[0, 1)}.  Fraction of units to "drop".}
 
 \item{stochastic}{Logical.  If \code{TRUE}, use inverted dropout with a
-random Bernoulli mask regenerated each epoch (proper regularization).
+random Bernoulli mask redrawn every training batch (proper regularization).
 If \code{FALSE} (default), use deterministic scaling by
 \code{(1 - rate)} — cheaper but weaker regularization.}
 
@@ -35,10 +35,11 @@ by \code{(1 - rate)} (deterministic expected-value scaling).
 During inference (\code{training = FALSE}), the layer is an identity (no change).
 }
 \note{
-With \code{stochastic = TRUE} the Bernoulli mask is regenerated once
-  per epoch (not per batch), because \code{ggml_opt_fit} processes all
-  batches inside a single C call.  This is weaker than per-batch dropout
-  but stronger than the deterministic variant.
+With \code{stochastic = TRUE} the Bernoulli mask is redrawn before
+  every training batch (in \code{ggml_fit()}, \code{\link{ggml_fit_generator}}
+  and a \code{\link{ggml_trainer}}'s \code{$step()}), from R's RNG, so
+  \code{set.seed()} reproduces a run. Validation batches and a trainer's
+  \code{$eval()} run with dropout off, like inference.
 }
 \section{Difference from Keras / inverted dropout}{
 

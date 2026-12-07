@@ -92,15 +92,23 @@ extern SEXP R_ggml_opt_loss_type_weighted_mse(void);
 extern SEXP R_ggml_opt_loss_type_mae(void);
 extern SEXP R_ggml_opt_loss_type_huber(void);
 extern SEXP R_ggml_opt_loss_type_binary_cross_entropy(void);
+extern SEXP R_ggml_opt_loss_type_sparse_cross_entropy(void);
+extern SEXP R_ggml_opt_loss_type_custom(void);
 extern SEXP R_ggml_opt_optimizer_type_adamw(void);
 extern SEXP R_ggml_opt_optimizer_type_sgd(void);
 extern SEXP R_ggml_opt_dataset_init(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP R_ggml_opt_dataset_free(SEXP);
 extern SEXP R_ggml_opt_dataset_ndata(SEXP);
+extern SEXP R_ggml_opt_dataset_permutation(SEXP);
 extern SEXP R_ggml_opt_dataset_data(SEXP);
 extern SEXP R_ggml_opt_dataset_labels(SEXP);
 extern SEXP R_ggml_opt_dataset_weights(SEXP, SEXP);
 extern SEXP R_ggml_opt_dataset_shuffle(SEXP, SEXP, SEXP);
+extern SEXP R_ggml_opt_seed_from_unif(SEXP);
+extern SEXP R_ggml_opt_rng_seeded(SEXP);
+extern SEXP R_ggml_opt_rng_state_get(SEXP);
+extern SEXP R_ggml_opt_rng_state_set(SEXP, SEXP, SEXP);
+extern SEXP R_ggml_opt_dataset_set_permutation(SEXP, SEXP);
 extern SEXP R_ggml_opt_dataset_get_batch(SEXP, SEXP, SEXP, SEXP);
 extern SEXP R_ggml_opt_default_params(SEXP, SEXP);
 extern SEXP R_ggml_opt_init(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
@@ -119,6 +127,7 @@ extern SEXP R_ggml_opt_labels_i(SEXP, SEXP);
 extern SEXP R_ggml_opt_loss_weights_i(SEXP, SEXP);
 extern SEXP R_ggml_opt_invalidate_alloc(SEXP);
 extern SEXP R_ggml_opt_graph_tensor(SEXP, SEXP);
+extern SEXP R_ggml_opt_graph_n_nodes(SEXP);
 extern SEXP R_ggml_opt_loss_i(SEXP, SEXP);
 extern SEXP R_ggml_opt_pred_i(SEXP, SEXP);
 extern SEXP R_ggml_opt_ncorrect_i(SEXP, SEXP);
@@ -141,12 +150,32 @@ extern SEXP R_ggml_opt_fit(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP,
 extern SEXP R_ggml_opt_grad_acc(SEXP, SEXP);
 extern SEXP R_ggml_opt_result_pred(SEXP);
 extern SEXP R_ggml_opt_prepare_alloc(SEXP, SEXP, SEXP, SEXP, SEXP);
-extern SEXP R_ggml_opt_epoch(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
-extern SEXP R_ggml_opt_init_for_fit(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
-extern SEXP R_ggml_opt_init_for_fit_multi(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ggml_opt_epoch(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ggml_batch_rec_new(SEXP, SEXP);
+extern SEXP R_ggml_batch_rec_reset(SEXP);
+extern SEXP R_ggml_batch_rec_tick(SEXP, SEXP);
+extern SEXP R_ggml_batch_rec_get(SEXP);
+extern SEXP R_ggml_count_params(SEXP);
+SEXP R_ggml_crc32(SEXP);
+extern SEXP R_ggml_dropout_fill(SEXP, SEXP);
+extern SEXP R_aug_flip(SEXP, SEXP, SEXP);
+extern SEXP R_aug_crop(SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_aug_rotate(SEXP, SEXP);
+extern SEXP R_aug_gather(SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_aug_scatter(SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ggml_opt_init_for_fit(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ggml_opt_init_for_fit_multi(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP R_ggml_sched_sync_threads(SEXP);
 extern SEXP R_ggml_opt_set_lr(SEXP, SEXP, SEXP);
 extern SEXP R_ggml_opt_get_lr(SEXP);
+extern SEXP R_ggml_opt_get_params(SEXP);
+extern SEXP R_ggml_opt_state_ready(SEXP);
+extern SEXP R_ggml_opt_get_iter(SEXP);
+extern SEXP R_ggml_opt_set_iter(SEXP, SEXP);
+extern SEXP R_ggml_opt_get_opt_i(SEXP);
+extern SEXP R_ggml_opt_momenta_info(SEXP);
+extern SEXP R_ggml_opt_get_momenta(SEXP, SEXP);
+extern SEXP R_ggml_opt_set_momenta(SEXP, SEXP, SEXP, SEXP);
 extern SEXP R_ggml_opt_set_wd(SEXP, SEXP);
 
 // Extended backend functions (defined in r_interface_backend.c)
@@ -313,10 +342,13 @@ extern SEXP R_ggml_backend_meta_device(SEXP, SEXP, SEXP);
 // Advanced Attention/Loss functions (defined in r_interface_graph.c)
 extern SEXP R_ggml_cross_entropy_loss(SEXP, SEXP, SEXP);
 extern SEXP R_ggml_cross_entropy_loss_back(SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ggml_cross_entropy_loss_ext(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ggml_cross_entropy_loss_ext_back(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP R_ggml_cumsum(SEXP, SEXP);
 extern SEXP R_ggml_flash_attn_ext_set_prec(SEXP, SEXP);
 extern SEXP R_ggml_mul_mat_set_prec(SEXP, SEXP);
 extern SEXP R_ggml_graph_set_matmul_prec(SEXP, SEXP);
+extern SEXP R_ggml_mark_matmul_prec(SEXP, SEXP);
 extern SEXP R_ggml_flash_attn_ext_get_prec(SEXP);
 extern SEXP R_ggml_flash_attn_ext_add_sinks(SEXP, SEXP);
 extern SEXP R_ggml_soft_max_add_sinks(SEXP, SEXP);
@@ -534,6 +566,28 @@ SEXP R_ggml_time_us(void) {
     return ScalarReal((double) us);
 }
 
+
+// CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) of a raw vector, returned as
+// a double in [0, 2^32). Used by ggml_serialize_model() to detect corruption --
+// not tampering: anyone can recompute it.
+SEXP R_ggml_crc32(SEXP x) {
+    if (TYPEOF(x) != RAWSXP) error("crc32: expected a raw vector");
+    static uint32_t table[256];
+    static int ready = 0;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        ready = 1;
+    }
+    const unsigned char * p = RAW(x);
+    const R_xlen_t n = XLENGTH(x);
+    uint32_t c = 0xFFFFFFFFu;
+    for (R_xlen_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+    return ScalarReal((double) (c ^ 0xFFFFFFFFu));
+}
 SEXP R_ggml_cycles(void) {
     int64_t cycles = ggml_cycles();
     return ScalarReal((double) cycles);
@@ -1852,15 +1906,23 @@ static const R_CallMethodDef CallEntries[] = {
     {"R_ggml_opt_loss_type_mae",                (DL_FUNC) &R_ggml_opt_loss_type_mae,                0},
     {"R_ggml_opt_loss_type_huber",              (DL_FUNC) &R_ggml_opt_loss_type_huber,              0},
     {"R_ggml_opt_loss_type_binary_cross_entropy", (DL_FUNC) &R_ggml_opt_loss_type_binary_cross_entropy, 0},
+    {"R_ggml_opt_loss_type_sparse_cross_entropy", (DL_FUNC) &R_ggml_opt_loss_type_sparse_cross_entropy, 0},
+    {"R_ggml_opt_loss_type_custom",               (DL_FUNC) &R_ggml_opt_loss_type_custom,               0},
     {"R_ggml_opt_optimizer_type_adamw",         (DL_FUNC) &R_ggml_opt_optimizer_type_adamw,         0},
     {"R_ggml_opt_optimizer_type_sgd",           (DL_FUNC) &R_ggml_opt_optimizer_type_sgd,           0},
     {"R_ggml_opt_dataset_init",                 (DL_FUNC) &R_ggml_opt_dataset_init,                 6},
     {"R_ggml_opt_dataset_free",                 (DL_FUNC) &R_ggml_opt_dataset_free,                 1},
     {"R_ggml_opt_dataset_ndata",                (DL_FUNC) &R_ggml_opt_dataset_ndata,                1},
+    {"R_ggml_opt_dataset_permutation",          (DL_FUNC) &R_ggml_opt_dataset_permutation,          1},
     {"R_ggml_opt_dataset_data",                 (DL_FUNC) &R_ggml_opt_dataset_data,                 1},
     {"R_ggml_opt_dataset_labels",               (DL_FUNC) &R_ggml_opt_dataset_labels,               1},
     {"R_ggml_opt_dataset_weights",              (DL_FUNC) &R_ggml_opt_dataset_weights,              2},
     {"R_ggml_opt_dataset_shuffle",              (DL_FUNC) &R_ggml_opt_dataset_shuffle,              3},
+    {"R_ggml_opt_seed_from_unif",               (DL_FUNC) &R_ggml_opt_seed_from_unif,               1},
+    {"R_ggml_opt_rng_seeded",                   (DL_FUNC) &R_ggml_opt_rng_seeded,                   1},
+    {"R_ggml_opt_rng_state_get",                (DL_FUNC) &R_ggml_opt_rng_state_get,                1},
+    {"R_ggml_opt_rng_state_set",                (DL_FUNC) &R_ggml_opt_rng_state_set,                3},
+    {"R_ggml_opt_dataset_set_permutation",      (DL_FUNC) &R_ggml_opt_dataset_set_permutation,      2},
     {"R_ggml_opt_dataset_get_batch",            (DL_FUNC) &R_ggml_opt_dataset_get_batch,            4},
     {"R_ggml_opt_default_params",               (DL_FUNC) &R_ggml_opt_default_params,               2},
     {"R_ggml_opt_init",                         (DL_FUNC) &R_ggml_opt_init,                         7},
@@ -1879,6 +1941,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"R_ggml_opt_loss_weights_i",               (DL_FUNC) &R_ggml_opt_loss_weights_i,               2},
     {"R_ggml_opt_invalidate_alloc",             (DL_FUNC) &R_ggml_opt_invalidate_alloc,             1},
     {"R_ggml_opt_graph_tensor",                 (DL_FUNC) &R_ggml_opt_graph_tensor,                 2},
+    {"R_ggml_opt_graph_n_nodes",                (DL_FUNC) &R_ggml_opt_graph_n_nodes,                1},
     {"R_ggml_opt_loss_i",                       (DL_FUNC) &R_ggml_opt_loss_i,                       2},
     {"R_ggml_opt_pred_i",                       (DL_FUNC) &R_ggml_opt_pred_i,                       2},
     {"R_ggml_opt_ncorrect_i",                   (DL_FUNC) &R_ggml_opt_ncorrect_i,                   2},
@@ -1901,12 +1964,32 @@ static const R_CallMethodDef CallEntries[] = {
     {"R_ggml_opt_grad_acc",                      (DL_FUNC) &R_ggml_opt_grad_acc,                      2},
     {"R_ggml_opt_result_pred",                   (DL_FUNC) &R_ggml_opt_result_pred,                   1},
     {"R_ggml_opt_prepare_alloc",                 (DL_FUNC) &R_ggml_opt_prepare_alloc,                 5},
-    {"R_ggml_opt_epoch",                         (DL_FUNC) &R_ggml_opt_epoch,                         7},
-    {"R_ggml_opt_init_for_fit",                  (DL_FUNC) &R_ggml_opt_init_for_fit,                  9},
-    {"R_ggml_opt_init_for_fit_multi",            (DL_FUNC) &R_ggml_opt_init_for_fit_multi,            10},
+    {"R_ggml_opt_epoch",                         (DL_FUNC) &R_ggml_opt_epoch,                         9},
+    {"R_ggml_batch_rec_new",                     (DL_FUNC) &R_ggml_batch_rec_new,                     2},
+    {"R_ggml_batch_rec_reset",                   (DL_FUNC) &R_ggml_batch_rec_reset,                   1},
+    {"R_ggml_batch_rec_tick",                    (DL_FUNC) &R_ggml_batch_rec_tick,                    2},
+    {"R_ggml_batch_rec_get",                     (DL_FUNC) &R_ggml_batch_rec_get,                     1},
+    {"R_ggml_count_params",                      (DL_FUNC) &R_ggml_count_params,                      1},
+    {"R_ggml_crc32",                             (DL_FUNC) &R_ggml_crc32,                             1},
+    {"R_ggml_dropout_fill",                      (DL_FUNC) &R_ggml_dropout_fill,                      2},
+    {"R_aug_flip",                               (DL_FUNC) &R_aug_flip,                               3},
+    {"R_aug_crop",                               (DL_FUNC) &R_aug_crop,                               4},
+    {"R_aug_rotate",                             (DL_FUNC) &R_aug_rotate,                             2},
+    {"R_aug_gather",                             (DL_FUNC) &R_aug_gather,                             4},
+    {"R_aug_scatter",                            (DL_FUNC) &R_aug_scatter,                            5},
+    {"R_ggml_opt_init_for_fit",                  (DL_FUNC) &R_ggml_opt_init_for_fit,                  10},
+    {"R_ggml_opt_init_for_fit_multi",            (DL_FUNC) &R_ggml_opt_init_for_fit_multi,            11},
     {"R_ggml_sched_sync_threads",                (DL_FUNC) &R_ggml_sched_sync_threads,                1},
     {"R_ggml_opt_set_lr",                        (DL_FUNC) &R_ggml_opt_set_lr,                        3},
     {"R_ggml_opt_get_lr",                        (DL_FUNC) &R_ggml_opt_get_lr,                        1},
+    {"R_ggml_opt_get_params",                    (DL_FUNC) &R_ggml_opt_get_params,                    1},
+    {"R_ggml_opt_state_ready",                   (DL_FUNC) &R_ggml_opt_state_ready,                   1},
+    {"R_ggml_opt_get_iter",                      (DL_FUNC) &R_ggml_opt_get_iter,                      1},
+    {"R_ggml_opt_set_iter",                      (DL_FUNC) &R_ggml_opt_set_iter,                      2},
+    {"R_ggml_opt_get_opt_i",                     (DL_FUNC) &R_ggml_opt_get_opt_i,                     1},
+    {"R_ggml_opt_momenta_info",                  (DL_FUNC) &R_ggml_opt_momenta_info,                  1},
+    {"R_ggml_opt_get_momenta",                   (DL_FUNC) &R_ggml_opt_get_momenta,                   2},
+    {"R_ggml_opt_set_momenta",                   (DL_FUNC) &R_ggml_opt_set_momenta,                   4},
     {"R_ggml_opt_set_wd",                        (DL_FUNC) &R_ggml_opt_set_wd,                        2},
 
     // Extended backend functions
@@ -2041,10 +2124,13 @@ static const R_CallMethodDef CallEntries[] = {
     // Advanced Attention/Loss
     {"R_ggml_cross_entropy_loss",               (DL_FUNC) &R_ggml_cross_entropy_loss,                3},
     {"R_ggml_cross_entropy_loss_back",          (DL_FUNC) &R_ggml_cross_entropy_loss_back,           4},
+    {"R_ggml_cross_entropy_loss_ext",           (DL_FUNC) &R_ggml_cross_entropy_loss_ext,            6},
+    {"R_ggml_cross_entropy_loss_ext_back",      (DL_FUNC) &R_ggml_cross_entropy_loss_ext_back,       7},
     {"R_ggml_cumsum",                           (DL_FUNC) &R_ggml_cumsum,                            2},
     {"R_ggml_flash_attn_ext_set_prec",          (DL_FUNC) &R_ggml_flash_attn_ext_set_prec,           2},
     {"R_ggml_mul_mat_set_prec",                 (DL_FUNC) &R_ggml_mul_mat_set_prec,                  2},
     {"R_ggml_graph_set_matmul_prec",            (DL_FUNC) &R_ggml_graph_set_matmul_prec,             2},
+    {"R_ggml_mark_matmul_prec",                 (DL_FUNC) &R_ggml_mark_matmul_prec,                  2},
     {"R_ggml_flash_attn_ext_get_prec",          (DL_FUNC) &R_ggml_flash_attn_ext_get_prec,           1},
     {"R_ggml_flash_attn_ext_add_sinks",         (DL_FUNC) &R_ggml_flash_attn_ext_add_sinks,          2},
     {"R_ggml_soft_max_add_sinks",               (DL_FUNC) &R_ggml_soft_max_add_sinks,                2},

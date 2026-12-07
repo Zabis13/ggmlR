@@ -6,6 +6,7 @@ if (requireNamespace("parsnip", quietly = TRUE)) library(parsnip)
 
 heavy <- c(
   "graph-visit-deep",
+  "train-precision-vulkan",
   "graph-visit-iterative",
   "normalization",
   "sequence-ops",

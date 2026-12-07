@@ -22,7 +22,8 @@ ggml_fit_opt_gen(
   silent = FALSE,
   loss_mask_ne0 = NULL,
   weight_decay = 0,
-  max_grad_norm = NULL
+  max_grad_norm = NULL,
+  dropout_masks = NULL
 )
 }
 \arguments{
@@ -72,6 +73,10 @@ epoch, following the same contract. Evaluated without a backward pass.}
 
 \item{max_grad_norm}{Global-norm gradient clipping, as for
 \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.}
+
+\item{dropout_masks}{Stochastic dropout masks of the graph
+(\code{graph_info$dropout_masks}): redrawn before every training batch,
+set to the identity for validation batches.}
 }
 \value{
 A history data frame, one row per epoch, as

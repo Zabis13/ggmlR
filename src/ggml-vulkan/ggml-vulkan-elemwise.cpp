@@ -979,9 +979,12 @@ static void ggml_vk_ssm_scan_back(ggml_backend_vk_context * ctx, vk_context& sub
     const uint32_t d_B_off  = d_A_off  + n_A_el;
     const uint32_t d_C_off  = d_B_off  + n_B_el;
 
-    // The incoming gradient is outputs followed by final states, like the
-    // forward result it belongs to.
+    // The incoming gradient is outputs followed by K state snapshots (slot 0 =
+    // final state), like the forward result it belongs to.
     const uint32_t g_s_off = n_x_el;
+    const uint32_t K = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    GGML_ASSERT(K >= 1);
+    GGML_ASSERT((uint64_t) ggml_nelements(dst->src[7]) == (uint64_t) n_x_el + (uint64_t) K * n_s_el);
 
     // Scratch: (nt + 1) states for every (sequence, head, channel).
     const size_t scratch_size =
@@ -1009,7 +1012,7 @@ static void ggml_vk_ssm_scan_back(ggml_backend_vk_context * ctx, vk_context& sub
         (uint32_t)src5->nb[2], (uint32_t)src5->nb[3],
         nh, nr, ng, nt, ns,
         d_s_off, d_x_off, d_dt_off, d_A_off, d_B_off, d_C_off,
-        g_s_off,
+        g_s_off, K,
     };
 
     vk_subbuffer src_buf[8] = {};

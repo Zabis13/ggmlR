@@ -104,7 +104,11 @@ Create, inspect and batch a dataset for \code{ggml-opt} training.
   \item{\code{ggml_opt_dataset_weights()}}{The loss weights tensor; see
     section \emph{Loss weights}.}
   \item{\code{ggml_opt_dataset_shuffle()}}{Shuffles the dataset using the
-    RNG from the optimizer context.}
+    RNG of the optimizer context. That RNG is seeded from R's RNG at the
+    first shuffle on the context (one number is drawn), so
+    \code{set.seed()} reproduces and varies the order; later shuffles on
+    the same context continue its stream without drawing again. A context
+    that never shuffles consumes nothing from R's RNG.}
   \item{\code{ggml_opt_dataset_get_batch()}}{Copies a batch of data and
     labels to the provided tensors.}
   \item{\code{ggml_opt_dataset_get_batch_head()}}{Multi-output counterpart

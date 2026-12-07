@@ -36,7 +36,8 @@ An object of class \code{ggml_trainer}: a list of functions
   \code{$eval(x, y, sample_weight = NULL)},
   \code{$predict(x, batch_size = NULL, matmul_precision = NULL)}, \code{$snapshot()},
   \code{$update_target(target, tau = 1)}, \code{$model()},
-  \code{$calibrate_bn(x)}, \code{$set_lr(lr)}, \code{$n_steps()}, \code{$free()}.
+  \code{$calibrate_bn(x)}, \code{$set_lr(lr)}, \code{$opt_state()},
+  \code{$set_opt_state(state)}, \code{$n_steps()}, \code{$free()}.
 }
 \description{
 Builds the graph and optimizer context for a compiled model and hands them
@@ -107,8 +108,9 @@ Omitting \code{sample_weight} on a weighted trainer means all ones. Only
 
 Sequential models and functional models (\code{\link{ggml_model}}) with
 \strong{one input and one output} are supported. Functional models with
-several inputs or outputs are refused. For a functional model with dropout
-the dropout masks are redrawn before every \code{$step()}.
+several inputs or outputs are refused. Stochastic dropout masks (sequential
+and functional) are redrawn before every \code{$step()}; \code{$eval()} runs
+with dropout off.
 }
 
 \section{Predicting during training}{
@@ -160,6 +162,42 @@ needs none of this. Predicting with the
 \emph{original} model object while the trainer is alive is not covered by
 this and can crash the session on the next step -- take the model from
 \code{$model()} instead.
+}
+
+\section{Checkpoint and resume}{
+
+\code{$opt_state()} returns the optimizer state as a plain R list of class
+\code{ggml_opt_state}: the step counter that drives Adam's bias correction
+(\code{iter}, a double, so long runs do not overflow), the learning rate, the
+optimizer's fixed hyperparameters and, for Adam, the first and second moments
+of every parameter by name. Weights are not part of it -- they come from
+\code{$model()}. The state holds no pointers, so \code{saveRDS()} stores it
+as is; the model goes through \code{\link{ggml_save_model}}. A checkpoint is
+therefore
+\preformatted{
+ggml_save_model(tr$model(), "ck_model.rds")
+saveRDS(tr$opt_state(), "ck_opt.rds")
+
+tr <- ggml_trainer(ggml_load_model("ck_model.rds"), batch_size = 32L)
+tr$set_opt_state(readRDS("ck_opt.rds"))
+}
+after which the run continues exactly as if it had not been interrupted. For
+Adam the moments double the checkpoint's size relative to the weights.
+
+\code{$set_opt_state(state)} is all or nothing: every check runs before
+anything is written. It is refused when the parameter names of the state and
+of the trainer differ in any way (renamed, missing or extra), when a
+parameter's type, shape or element count differs, when names are empty or
+duplicated, when the optimizer differs, or when Adam's \code{beta1},
+\code{beta2}, \code{eps} or the weight decay differ (those are fixed by
+\code{\link{ggml_compile}} and \code{ggml_trainer()}, so a mismatch means a
+different setup, not a resumed one). The learning rate is taken from the
+state: it overrides \code{$set_lr()} until the next \code{$set_lr()}.
+
+With gradient accumulation (\code{nbatch_logical}) both methods work only on
+a period boundary, where no partial gradient is pending; mid-period they stop
+with an error. \code{max_grad_norm}, the period length and the RNG behind
+dropout masks are not part of the state.
 }
 
 \section{Batch norm}{

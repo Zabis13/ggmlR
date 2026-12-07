@@ -15,7 +15,8 @@ ggml_opt_init_for_fit_multi(
   inputs = NULL,
   outputs = NULL,
   weight_decay = 0,
-  max_grad_norm = NULL
+  max_grad_norm = NULL,
+  loss_ext = NULL
 )
 }
 \arguments{
@@ -40,6 +41,8 @@ ggml_opt_init_for_fit_multi(
 \item{weight_decay}{As for \code{ggml_opt_init_for_fit()}.}
 
 \item{max_grad_norm}{As for \code{ggml_opt_init_for_fit()}.}
+
+\item{loss_ext}{As for \code{ggml_opt_init_for_fit()}, one entry per head.}
 }
 \value{
 List with elements `opt_ctx` and `lr_ud`

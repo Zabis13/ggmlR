@@ -443,6 +443,14 @@ ggml_unfreeze_bn_stats.default <- function(model, from = 1L, to = length(model$l
 #'   \code{$predict()} and its snapshots unless a call gives its own
 #'   \code{matmul_precision}; training is unaffected. See the precision section
 #'   of \code{\link{ggml_predict}}.
+#' @param train_precision Matrix-multiply precision for training, the same two
+#'   values: \code{"f32"} marks every multiply and flash attention of the
+#'   training graph \code{GGML_PREC_F32} for \code{ggml_fit()},
+#'   \code{\link{ggml_fit_generator}} and \code{\link{ggml_trainer}}. Only the
+#'   forward multiplies need it: their backward is an outer product that
+#'   accumulates in f32 anyway. The CPU computes in f32 either way; on an fp16
+#'   Vulkan device \code{"f32"} is slower and more accurate. Inference graphs
+#'   follow \code{predict_precision}, not this.
 #' @param max_grad_norm Clip gradients by their global L2 norm before every
 #'   optimizer step in \code{ggml_fit()} and a trainer: each gradient is scaled
 #'   by \code{min(1, max_grad_norm / (norm + 1e-6))}. \code{NULL} (the
@@ -467,6 +475,7 @@ ggml_compile <- function(model, optimizer = "adam",
                           loss_weights = NULL,
                           weight_decay = 0,
                           predict_precision = "default",
+                          train_precision = "default",
                           max_grad_norm = NULL) {
   UseMethod("ggml_compile")
 }
@@ -494,6 +503,18 @@ nn_apply_matmul_precision <- function(graph, precision) {
   if (identical(precision, "f32"))
     .Call("R_ggml_graph_set_matmul_prec", graph, 10L, PACKAGE = "ggmlR")
   invisible(NULL)
+}
+
+# Training graphs exist only as output tensors until ggml-opt builds gf, gb_grad
+# and gb_opt from them -- all three sharing these tensor objects -- so the
+# multiplies are marked by walking back from the outputs. Called by the graph
+# builders when training = TRUE, i.e. before ggml_opt_init(). Returns the
+# number of multiply/attention nodes reached (0 for "default").
+nn_apply_train_precision <- function(model, outputs) {
+  precision <- model$compilation$train_precision %||% "default"
+  if (!identical(precision, "f32")) return(invisible(0L))
+  if (!is.list(outputs)) outputs <- list(outputs)
+  invisible(.Call("R_ggml_mark_matmul_prec", outputs, 10L, PACKAGE = "ggmlR"))
 }
 
 # Supported names, shared by both compile() methods. The training code maps
@@ -750,6 +771,7 @@ ggml_compile.ggml_sequential_model <- function(model, optimizer = "adam",
                                                 loss_weights = NULL,
                                                 weight_decay = 0,
                                                 predict_precision = "default",
+                                                train_precision = "default",
                                                 max_grad_norm = NULL) {
   if (length(model$layers) == 0) {
     stop("Model has no layers. Add layers before compiling.")
@@ -767,6 +789,7 @@ ggml_compile.ggml_sequential_model <- function(model, optimizer = "adam",
   nn_validate_compilation(optimizer, loss, metrics)
   weight_decay <- nn_check_weight_decay(weight_decay)
   predict_precision <- nn_check_precision(predict_precision, "predict_precision")
+  train_precision <- match.arg(train_precision, NN_MATMUL_PRECISIONS)
 
   # 1. Shape inference
   model <- nn_infer_shapes(model)
@@ -823,6 +846,7 @@ ggml_compile.ggml_sequential_model <- function(model, optimizer = "adam",
   model$compilation$max_grad_norm <-
     if (nn_check_max_grad_norm(max_grad_norm) > 0) as.numeric(max_grad_norm) else NULL
   model$compilation$predict_precision <- predict_precision
+  model$compilation$train_precision <- train_precision
   # Record requested vs actually-used backend so a silent "auto" -> CPU
   # fallback is inspectable later (see ggml_model_backend()).
   model$compilation$backend_requested <- backend
@@ -848,10 +872,13 @@ nn_seq_takes_indices <- function(model)
 # The vocabulary its token indices must fit, or NULL when the input is not
 # indices. For a functional model: the smallest table among the embeddings fed
 # straight from an int32 input.
-nn_index_vocab <- function(model) {
+nn_index_vocab <- function(model) nn_input_vocab(model, 1L)
+
+# The same for input i of a functional model (a sequential model has one).
+nn_input_vocab <- function(model, i) {
   if (inherits(model, "ggml_sequential_model"))
     return(if (nn_seq_takes_indices(model)) model$layers[[1L]]$config$vocab_size)
-  inp <- model$inputs[[1L]]
+  inp <- model$inputs[[i]]
   if (!identical(inp$config$dtype, "int32")) return(NULL)
   v <- integer(0)
   for (node in nn_topo_sort(model$outputs))
@@ -1037,11 +1064,35 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
       ggml_set_name(layer$weights$h0,   paste0(nm, "_h0"))
     }
 
+    # Stochastic dropout: a 0/1 mask, one value per activation of the batch,
+    # redrawn per training batch (nn_dropout_fill / ggml_opt_epoch). Only for
+    # training graphs; at inference dropout is the identity. A mask handle left
+    # on a stored layer by an earlier build belongs to a freed context: drop it.
+    layer$dropout_mask <- NULL
+    if (identical(layer$type, "dropout") && training &&
+        isTRUE(layer$config$stochastic)) {
+      layer$dropout_mask <- ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32,
+                                               prod(layer$input_shape), batch_size)
+      ggml_set_name(layer$dropout_mask,
+                    paste0(layer$name %||% paste0("dropout_", i), "_mask"))
+    }
+
     layers_built[[i]] <- layer
   }
 
   # Allocate all tensors in ctx_weights (inputs + weights) via backend
   buffer <- ggml_backend_alloc_ctx_tensors(ctx_weights, backend)
+
+  dropout_masks <- list()
+  for (layer in layers_built) {
+    if (!is.null(layer$dropout_mask)) {
+      dropout_masks[[length(dropout_masks) + 1L]] <- list(
+        mask = layer$dropout_mask, rate = layer$config$rate,
+        ne = ggml_nelements(layer$dropout_mask))
+    }
+  }
+  # The buffer is uninitialised: start from the identity.
+  nn_dropout_fill(dropout_masks, train = FALSE)
 
   # Initialize weights: prefer weights_data (R vectors from load), then trained
   # tensor weights, then random init. Random init comes from the model's
@@ -1288,6 +1339,7 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
     layers_built[[n_layers]]$config$activation <- "softmax"
   }
   ggml_set_output(outputs)
+  if (training) nn_apply_train_precision(model, outputs)
 
   list(
     ctx_weights = ctx_weights,
@@ -1296,6 +1348,7 @@ nn_build_graph <- function(model, batch_size, training = TRUE,
     outputs = outputs,
     buffer = buffer,
     layers_built = layers_built,
+    dropout_masks = dropout_masks,
     bn_stats = if (is.null(bn_sink)) NULL else bn_sink$items
   )
 }
@@ -1458,6 +1511,27 @@ nn_bn_calibrate <- function(model, x) {
 #'     \code{validation_split}, \code{validation_data}, \code{class_weight}
 #'     and \code{sample_weight} -- are rejected rather than ignored, and
 #'     \code{shuffle} is inert because the generator owns its own order.}
+#'   \item{augment}{Image models only (\code{input_shape = c(H, W, C)}, data
+#'     \code{[N, H, W, C]}): a \code{function(x)} of an array
+#'     \code{[N, H, W, C]} returning an array of the same shape and storage
+#'     mode, e.g. \code{\link{ggml_augmenter}} of \code{\link{ggml_augment_flip}},
+#'     \code{\link{ggml_augment_crop}}, \code{\link{ggml_augment_rotate}}.
+#'     Before every epoch it is applied to the original training rows -- never
+#'     to the validation part, and never to the previous epoch's result -- and
+#'     the dataset is rewritten. The split itself is made once. So each image
+#'     gets a fresh transform once per epoch rather than per batch; for flips
+#'     and crops that is the same thing, since an image is seen once per
+#'     epoch. Random numbers come from R's RNG, augment first and then the
+#'     dropout masks, so \code{set.seed()} reproduces a run, and the first
+#'     \code{k} epochs do not depend on \code{epochs}. Memory: during the
+#'     rewrite the training part exists twice more (the slice in R layout and
+#'     its augmented copy) plus one new copy of all the data for the upload;
+#'     the copies are released right after the upload. Time: for 50000 images
+#'     of 32 x 32 x 3 the rewrite with crop + flip takes about 5 s per epoch on
+#'     a desktop CPU (\code{inst/scripts/bench_augment.R}). For a functional model
+#'     with several inputs only the first input is augmented, and it must be
+#'     the image. With a
+#'     \code{generator}, augment inside the generator instead.}
 #' }
 #'
 #' \strong{Low-level (optimizer loop):}
@@ -1478,6 +1552,33 @@ nn_bn_calibrate <- function(model, x) {
 #' }
 #'
 #' @param ... Arguments passed to the appropriate implementation.
+#' @param resume Path to a checkpoint written by
+#'   \code{\link{ggml_callback_model_checkpoint}}: continue that run. See the
+#'   section \emph{Resuming}.
+#' @section Resuming:
+#' \code{ggml_fit(model, x, y, epochs = E, callbacks = cbs, resume = path)}
+#' continues the run that wrote the checkpoint, from the epoch after the saved
+#' one up to \code{E} -- \code{epochs} is the \emph{total}, as in the first
+#' run. \code{model} is a freshly compiled model of the same architecture;
+#' pass the same data, batch size, validation settings and callbacks list as
+#' the first run (the same callbacks in the same order: their states are
+#' restored by position).
+#'
+#' Restored: the weights, the optimizer state (Adam moments, step counter,
+#' learning rate), the history (the returned history covers all epochs), the
+#' callbacks' states (early stopping's best value and patience counter, LR
+#' schedules, the checkpoint callback's own), R's RNG state
+#' (\code{.Random.seed}), and the data order (the shuffle RNG of the dataset
+#' and its permutation, or the sample order of the multi-input path). With
+#' in-memory data an interrupted and resumed run then gives the same result as
+#' an uninterrupted one on the CPU, bit for bit. A checkpoint written without
+#' optimizer state (\code{save_optimizer = FALSE}) resumes with a fresh
+#' optimizer, and a warning.
+#'
+#' Not restored: the state of a \code{generator} -- the order of its batches
+#' is its own -- and of user callbacks without \code{get_state()}. Such a run
+#' continues, but may differ from an uninterrupted one. On a GPU the result
+#' matches to floating-point reproducibility of the backend, not bit for bit.
 #' @return For Sequential models: the trained model (invisibly).
 #'   For the low-level API: a data frame with columns
 #'   \code{epoch}, \code{train_loss}, \code{train_accuracy},
@@ -1518,14 +1619,80 @@ nn_bn_calibrate <- function(model, x) {
 #'                   sample_weight = sw, verbose = 0)
 #' }
 #' @export
-ggml_fit <- function(model, ...) {
+ggml_fit <- function(model, ..., resume = NULL) {
   # Detect low-level call: all keyword args, no positional 'model'
   # (sched = ..., ctx_compute = ..., etc.)
   if (missing(model)) {
     return(do.call(ggml_fit_opt, list(...)))
   }
   nn_stop_if_quantized(model, "ggml_fit()")
+  if (!is.null(resume)) return(.ggml_fit_resumed(model, resume, ...))
   UseMethod("ggml_fit")
+}
+
+# The methods, without the resume handling of the generic.
+.ggml_fit_dispatch <- function(model, ...) UseMethod("ggml_fit")
+
+# ggml_fit(resume = ): weights in before the graph is built, the rest of the
+# checkpoint handed to the fit through .ggmlr_state$fit_resume (taken by
+# .ggml_fit_ctx_push() and applied in .ggml_cb_train_begin()), the history put
+# back together at the end.
+.ggml_fit_resumed <- function(model, resume, ...) {
+  if (!is.character(resume) || length(resume) != 1L || is.na(resume))
+    stop("'resume' must be the path of a checkpoint file", call. = FALSE)
+  if (!file.exists(resume))
+    stop(sprintf("checkpoint '%s' does not exist", resume), call. = FALSE)
+  payload <- nn_ser_payload(readBin(resume, "raw", file.size(resume)), trusted = FALSE)
+  ck <- payload$checkpoint
+  if (is.null(ck))
+    stop(sprintf("'%s' is a model file, not a checkpoint of ggml_callback_model_checkpoint()",
+                 resume), call. = FALSE)
+  if (!identical(as.integer(ck$version), NN_CKPT_VERSION))
+    stop(sprintf("checkpoint '%s' has format %s; this ggmlR reads %d", resume,
+                 format(ck$version), NN_CKPT_VERSION), call. = FALSE)
+  epochs <- list(...)[["epochs"]] %||% 1L
+  if (ck$epoch >= epochs)
+    stop(sprintf(paste0("the checkpoint is at epoch %d; 'epochs' (%d) is the total ",
+                        "number of epochs and must be larger to continue"),
+                 as.integer(ck$epoch), as.integer(epochs)), call. = FALSE)
+  if (!isTRUE(model$compiled))
+    stop("resume: 'model' must be compiled (a fresh model of the same architecture)",
+         call. = FALSE)
+
+  # The weights: through a CPU copy of the checkpoint's model, matched by
+  # position and checked by ggml_copy_weights().
+  from <- nn_model_from_payload(payload, backend = "cpu",
+                                label = sprintf("checkpoint '%s'", resume))
+  on.exit({
+    cc <- from$compilation
+    if (!is.null(cc$sched))       ggml_backend_sched_free(cc$sched)
+    if (!is.null(cc$backend))     ggml_backend_free(cc$backend)
+    if (!is.null(cc$cpu_backend)) ggml_backend_free(cc$cpu_backend)
+  }, add = TRUE)
+  model <- ggml_copy_weights(from, model)
+
+  .ggmlr_state$fit_resume <- ck
+  on.exit(.ggmlr_state$fit_resume <- NULL, add = TRUE)
+  model <- .ggml_fit_dispatch(model, ...)
+  model$history <- .ggml_history_prepend(model$history, ck$history)
+  model
+}
+
+# The checkpoint's history (one logs list per epoch) in front of a resumed
+# fit's: every column of `h`, epochs numbered on.
+.ggml_history_prepend <- function(h, prev) {
+  if (is.null(h) || !length(prev)) return(h)
+  for (nm in setdiff(names(h), "epochs")) {
+    before <- vapply(prev, function(l) {
+      v <- l[[nm]]
+      if (is.null(v)) NA_real_ else as.numeric(v)[1L]
+    }, numeric(1))
+    h[[nm]] <- c(before, h[[nm]])
+  }
+  n_prev <- length(prev)
+  h$epochs <- c(vapply(prev, function(l) as.integer(l$epoch), integer(1)),
+                as.integer(n_prev + seq_len(length(h$train_loss) - n_prev)))
+  h
 }
 
 #' @rdname ggml_fit
@@ -1545,7 +1712,8 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
                                 validation_split = 0.0, validation_data = NULL,
                                 class_weight = NULL, sample_weight = NULL,
                                 verbose = 1, shuffle = TRUE,
-                                callbacks = list(), generator = NULL, ...) {
+                                callbacks = list(), generator = NULL,
+                                augment = NULL, ...) {
   # Streaming path: no dataset is materialised, so the arguments that are
   # defined in terms of one are rejected rather than quietly ignored. `shuffle`
   # is simply inert here -- the generator owns the order it yields batches in.
@@ -1569,6 +1737,11 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
            "before training and are not supported with a generator; scale the ",
            "labels inside the generator instead.", call. = FALSE)
     }
+    if (!is.null(augment)) {
+      stop("'augment' rewrites an in-memory dataset each epoch; with a ",
+           "generator, augment each batch inside the generator instead.",
+           call. = FALSE)
+    }
     return(ggml_fit_generator(model, generator = generator, epochs = epochs,
                               batch_size = batch_size, verbose = verbose,
                               callbacks = callbacks, ...))
@@ -1576,6 +1749,8 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
   if (!model$compiled) {
     stop("Model must be compiled before training. Call ggml_compile() first.")
   }
+  .aug_check_fit(augment, model$input_shape, nn_seq_takes_indices(model))
+  if (!is.null(augment)) .aug_check_images(x, "ggml_fit(augment = )")
 
   # class_weight / sample_weight: rules in nn_resolve_sample_weights(), shared
   # with the functional path. CE scales the labels (zero-weight rows dropped),
@@ -1676,6 +1851,8 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
   labels_tensor <- ggml_opt_dataset_labels(dataset)
   ggml_backend_tensor_set_data(data_tensor, x_ggml)
   ggml_backend_tensor_set_data(labels_tensor, y_ggml)
+  # augment: each epoch rewrites the training rows from this original copy.
+  augment_hook <- .aug_dataset_hook(augment, x_ggml, input_shape, dataset)
 
   # Loss weights for weighted MSE (loss = sum(w*(pred-y)^2)/nelem).
   # A vector gives [1, ndata] (one weight per sample); a matrix gives
@@ -1700,6 +1877,7 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
   use_ce_loss <- !use_weighted_mse &&
     model$compilation$loss %in% c("categorical_crossentropy", "crossentropy", "cross_entropy")
   graph_info <- nn_build_graph(model, batch_size, logits_output = use_ce_loss)
+  .ggml_fit_ctx_push(model, graph_info); on.exit(.ggml_fit_ctx_pop(), add = TRUE)
 
   # Map optimizer and loss
   optimizer_type <- switch(model$compilation$optimizer,
@@ -1745,7 +1923,9 @@ ggml_fit_sequential <- function(model, x, y, epochs = 1, batch_size = 32,
     silent = (verbose == 0),
     loss_mask_ne0 = loss_mask_ne0,
     weight_decay = model$compilation$weight_decay %||% 0,
-    max_grad_norm = model$compilation$max_grad_norm
+    max_grad_norm = model$compilation$max_grad_norm,
+    dropout_masks = graph_info$dropout_masks,
+    before_epoch  = augment_hook
   )
 
   # Store built layers (with trained weights)
@@ -1919,7 +2099,9 @@ ggml_evaluate.ggml_sequential_model <- function(model, x, y, batch_size = 32,
 #'
 #'   Which setting wins: the \code{matmul_precision} argument of the call, then
 #'   the model's \code{predict_precision}, then \code{"default"}.
-#' @return Matrix of predictions with shape \code{[N, output_units]}
+#' @return Matrix of predictions with shape \code{[N, output_units]}. A
+#'   multi-output functional model returns a list of such matrices, one per
+#'   head, named after the output layers (as in \code{loss}/\code{loss_weights}).
 #' @export
 ggml_predict <- function(model, ...) {
   # A trainer snapshot whose memory has been released would read freed tensors.
@@ -2107,6 +2289,7 @@ nn_store_trained_weights <- function(model, graph_info) {
   if (!is.null(graph_info[["layers_built"]])) {
     model$layers <- lapply(graph_info[["layers_built"]], function(l) {
       l$weights_data <- NULL
+      l$dropout_mask <- NULL   # a training-graph handle, not model state
       l
     })
   } else {
@@ -2542,7 +2725,20 @@ ggml_save_model <- function(model, path) {
 
 #' @export
 ggml_save_model.ggml_sequential_model <- function(model, path) {
-  if (!model$compiled) stop("Model must be compiled before saving.")
+  saveRDS(nn_model_payload(model), path)
+  invisible(model)
+}
+
+# The list ggml_save_model() writes and ggml_serialize_model() encodes: pure R
+# data (configs, weight vectors, node graphs), no ggml pointers.
+nn_model_payload <- function(model) {
+  if (!isTRUE(model$compiled)) stop("Model must be compiled before saving.")
+  if (inherits(model, "ggml_sequential_model")) return(nn_payload_sequential(model))
+  if (inherits(model, "ggml_functional_model")) return(nn_payload_functional(model))
+  stop("Unsupported model class: ", class(model)[1L], call. = FALSE)
+}
+
+nn_payload_sequential <- function(model) {
 
   # Strip live ggml tensors; keep only serialisable config + weight values
   layers_clean <- lapply(model$layers, function(l) {
@@ -2561,7 +2757,7 @@ ggml_save_model.ggml_sequential_model <- function(model, path) {
          weights_data= wdata)
   })
 
-  saveRDS(list(
+  list(
     model_class  = "ggml_sequential_model",
     input_shape  = model$input_shape,
     init_seed    = model[["init_seed"]],
@@ -2573,17 +2769,21 @@ ggml_save_model.ggml_sequential_model <- function(model, path) {
       weight_decay = model$compilation$weight_decay,
       max_grad_norm = model$compilation$max_grad_norm,
       predict_precision = model$compilation$predict_precision,
+      train_precision = model$compilation$train_precision %||% "default",
       weight_type = nn_model_weight_type(model),
       keep_output = model$compilation$keep_output %||% TRUE
     ),
     version = NN_MODEL_FORMAT
-  ), path)
-  invisible(model)
+  )
 }
 
 #' @export
 ggml_save_model.ggml_functional_model <- function(model, path) {
-  if (!model$compiled) stop("Model must be compiled before saving.")
+  saveRDS(nn_model_payload(model), path)
+  invisible(model)
+}
+
+nn_payload_functional <- function(model) {
 
   # node_weights: list of node_id -> list of ggml tensors
   # Extract numeric data from each tensor
@@ -2607,7 +2807,7 @@ ggml_save_model.ggml_functional_model <- function(model, path) {
     nw_data <- model[["node_weights_data"]]
   }
 
-  saveRDS(list(
+  list(
     model_class  = "ggml_functional_model",
     init_seed    = model[["init_seed"]],
     # batch_norm nodes still behaving as RMSNorm (see ggml_load_model).
@@ -2624,6 +2824,7 @@ ggml_save_model.ggml_functional_model <- function(model, path) {
       weight_decay = model$compilation$weight_decay,
       max_grad_norm = model$compilation$max_grad_norm,
       predict_precision = model$compilation$predict_precision,
+      train_precision = model$compilation$train_precision %||% "default",
       weight_type = nn_model_weight_type(model),
       keep_output = model$compilation$keep_output %||% TRUE
     ),
@@ -2632,8 +2833,7 @@ ggml_save_model.ggml_functional_model <- function(model, path) {
     # nodes themselves; without them a reloaded model would train every layer.
     frozen_nodes      = model$frozen_nodes,
     version = NN_MODEL_FORMAT
-  ), path)
-  invisible(model)
+  )
 }
 
 #' Load a Full Model (Architecture + Weights)
@@ -2641,6 +2841,13 @@ ggml_save_model.ggml_functional_model <- function(model, path) {
 #' Restores a model previously saved with \code{ggml_save_model()}.  The
 #' returned model is compiled and ready for \code{ggml_predict()} /
 #' \code{ggml_evaluate()}.  Call \code{ggml_fit()} again to continue training.
+#'
+#' @section Security:
+#' The file is read with \code{readRDS()}, which can run code stored in it
+#' (and a file may carry R functions, e.g. custom layers). Load only files you
+#' wrote yourself or otherwise trust. For model bytes from elsewhere -- a
+#' server upload, a shared pin -- use \code{\link{ggml_unserialize_model}},
+#' whose default mode never runs code.
 #'
 #' @param path File path to an RDS file written by \code{ggml_save_model()}.
 #' @param backend Backend selection: \code{"auto"}, \code{"cpu"}, or
@@ -2683,7 +2890,12 @@ ggml_load_model <- function(path, backend = "auto") {
                         "ggmlR; this version reads up to format %d. Update ggmlR."),
                  path, as.integer(data$version), NN_MODEL_FORMAT), call. = FALSE)
   }
+  nn_model_from_payload(data, backend, label = sprintf("'%s'", path))
+}
 
+# Rebuild a compiled model from a payload (nn_model_payload()). The caller has
+# checked the format version. `label` names the source in messages.
+nn_model_from_payload <- function(data, backend, label) {
   if (data$model_class == "ggml_sequential_model") {
     # Reconstruct sequential model
     model <- ggml_model_sequential()
@@ -2714,7 +2926,9 @@ ggml_load_model <- function(path, backend = "auto") {
       # NULL in files saved before weight_decay existed: off, as it was then.
       weight_decay = data$compilation$weight_decay %||% 0,
       max_grad_norm = data$compilation$max_grad_norm,
-      predict_precision = data$compilation$predict_precision %||% "default"
+      predict_precision = data$compilation$predict_precision %||% "default",
+      # NULL in files saved before train_precision existed: default, as it was then.
+      train_precision = data$compilation$train_precision %||% "default"
     )
     return(invisible(nn_restore_quant(model, data$compilation)))
 
@@ -2734,7 +2948,9 @@ ggml_load_model <- function(path, backend = "auto") {
       loss_weights = data$compilation$loss_weights,
       weight_decay = data$compilation$weight_decay %||% 0,
       max_grad_norm = data$compilation$max_grad_norm,
-      predict_precision = data$compilation$predict_precision %||% "default"
+      predict_precision = data$compilation$predict_precision %||% "default",
+      # NULL in files saved before train_precision existed: default, as it was then.
+      train_precision = data$compilation$train_precision %||% "default"
     )
 
     # Ensure no stale ggml tensor pointers from the freshly-created model.
@@ -2759,9 +2975,9 @@ ggml_load_model <- function(path, backend = "auto") {
     if (length(legacy)) {
       model$legacy_rms_bn <- legacy
       warning(sprintf(paste0(
-        "'%s' was saved when functional batch_norm was RMS normalization; its ",
+        "%s was saved when functional batch_norm was RMS normalization; its ",
         "%d batch_norm node(s) keep that behaviour. Rebuild and retrain the ",
-        "model to get real batch normalization."), path, length(legacy)),
+        "model to get real batch normalization."), label, length(legacy)),
         call. = FALSE)
     }
     return(invisible(nn_restore_quant(model, data$compilation)))

@@ -51,6 +51,23 @@
 .gen_next_batch <- function(generator, what = "generator") {
   batch <- generator()
   if (is.null(batch)) return(NULL)
+  batch <- .gen_parse_batch(batch, what)
+
+  # ggml_fit_opt_gen() drives one input tensor and one labels tensor. Several
+  # inputs or heads go through a functional model, whose loop knows how many
+  # tensors there are and which head each label belongs to.
+  if (length(batch$inputs) > 1L || length(batch$labels) > 1L) {
+    stop("ggml_fit_opt_gen() takes one input and one label per batch; for ",
+         "several inputs or outputs train a functional model with ",
+         "ggml_fit(model, generator = ).", call. = FALSE)
+  }
+  batch
+}
+
+# Internal: normalise what a generator returned into list(inputs =, labels =),
+# both lists. Accepts the named form or the bare list(x, y) pair; `inputs` and
+# `labels` may each be a single object or a list of them. Label names are kept.
+.gen_parse_batch <- function(batch, what = "generator") {
   if (!is.list(batch)) {
     stop("'", what, "' must return a list, or NULL when exhausted; got ",
          class(batch)[1], ".", call. = FALSE)
@@ -70,23 +87,11 @@
     labels <- batch[[2L]]
   }
 
-  if (!is.list(inputs)) inputs <- list(inputs)
-  if (!is.list(labels)) labels <- list(labels)
+  # A data.frame is a list too, but it is one input, not a list of inputs.
+  if (!is.list(inputs) || is.data.frame(inputs)) inputs <- list(inputs)
+  if (!is.list(labels) || is.data.frame(labels)) labels <- list(labels)
   if (length(inputs) == 0L) {
     stop("'", what, "' returned a batch with no inputs.", call. = FALSE)
-  }
-
-  # The list form is the contract so that multi-head fits it later without a
-  # break, but only one head is wired up so far: ggml_fit_opt_multi() gives all
-  # heads one labels tensor addressed by offset, not a tensor each, and an
-  # offset that is wrong converges just as smoothly as one that is right. That
-  # cannot be told apart by a "loss goes down" test, so the branch waits for the
-  # functional API rather than being written blind.
-  if (length(inputs) > 1L || length(labels) > 1L) {
-    stop("multi-head/multi-output through a generator is not supported until ",
-         "the functional API step; this is a current limit, not a bug. Use ",
-         "list(inputs = list(x), labels = list(y)) with a single head.",
-         call. = FALSE)
   }
   list(inputs = inputs, labels = labels)
 }
@@ -137,7 +142,8 @@
 # source broke its promise -- a rollout that died, fewer shards than expected --
 # and training on a truncated epoch would hide it.
 .gen_run_epoch <- function(generator, opt_ctx, result, backward, steps, what,
-                           epoch = NA_integer_) {
+                           dropout_masks = NULL,
+                           epoch = NA_integer_, batch_rec = NULL) {
   done <- 0L
   repeat {
     if (!is.null(steps) && done >= steps) break
@@ -151,7 +157,10 @@
       }
       break
     }
+    # Fresh masks for a training batch, the identity for a validation one.
+    nn_dropout_fill(dropout_masks, train = backward)
     .gen_run_step(opt_ctx, batch, result, backward)
+    .ggml_cb_batch_tick(batch_rec, if (backward) 0L else 1L)
     done <- done + 1L
   }
   done
@@ -236,6 +245,9 @@
 #' @param callbacks List of callback lists, as for \code{\link{ggml_fit_opt}}
 #' @param silent Suppress per-epoch messages
 #' @param loss_mask_ne0 Width of the per-output loss mask, or NULL
+#' @param dropout_masks Stochastic dropout masks of the graph
+#'   (\code{graph_info$dropout_masks}): redrawn before every training batch,
+#'   set to the identity for validation batches.
 #' @param max_grad_norm Global-norm gradient clipping, as for
 #'   \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.
 #' @param weight_decay Decoupled weight decay in \code{[0, 1]}, as for
@@ -258,7 +270,8 @@ ggml_fit_opt_gen <- function(sched, ctx_compute, inputs, outputs, generator,
                              silent      = FALSE,
                              loss_mask_ne0 = NULL,
                              weight_decay = 0,
-                             max_grad_norm = NULL) {
+                             max_grad_norm = NULL,
+                             dropout_masks = NULL) {
 
   if (!is.function(generator)) {
     stop("'generator' must be a function of no arguments returning one batch, ",
@@ -324,8 +337,10 @@ ggml_fit_opt_gen <- function(sched, ctx_compute, inputs, outputs, generator,
 
   hist <- vector("list", epochs)
 
+  .ggml_cb_attach(state, opt_ctx)
+  batch_rec <- .ggml_cb_batch_setup(callbacks, state, sched, opt_ctx)
   .ggml_cb_train_begin(callbacks, state)
-  for (k in seq_len(epochs)) {
+  for (k in .ggml_fit_epochs(epochs)) {
     # Callbacks and LR schedules see the shifted number; the history rows carry
     # it too, so resuming a run continues the curve rather than restarting it.
     epoch <- initial_epoch + k
@@ -345,9 +360,12 @@ ggml_fit_opt_gen <- function(sched, ctx_compute, inputs, outputs, generator,
 
     if (!silent) message(sprintf("Epoch %d/%d", epoch, state$nepoch))
 
+    .ggml_cb_batch_reset(batch_rec)
     nsteps <- .gen_run_epoch(generator, opt_ctx, result_train,
                              backward = TRUE, steps = steps_per_epoch,
-                             what = "generator", epoch = epoch)
+                             what = "generator", epoch = epoch,
+                             dropout_masks = dropout_masks,
+                             batch_rec = batch_rec)
     if (nsteps == 0L) {
       # A whole epoch without a single batch means the generator did not restart
       # itself. There is nothing to train on and no way to make the next epoch
@@ -367,7 +385,9 @@ ggml_fit_opt_gen <- function(sched, ctx_compute, inputs, outputs, generator,
     if (!is.null(validation_generator)) {
       nval <- .gen_run_epoch(validation_generator, opt_ctx, result_eval,
                              backward = FALSE, steps = validation_steps,
-                             what = "validation_generator")
+                             what = "validation_generator",
+                             dropout_masks = dropout_masks,
+                             batch_rec = batch_rec)
       if (nval > 0L) {
         val_loss_res <- ggml_opt_result_loss(result_eval)
         val_acc_res  <- ggml_opt_result_accuracy(result_eval)
@@ -392,12 +412,15 @@ ggml_fit_opt_gen <- function(sched, ctx_compute, inputs, outputs, generator,
                       if (is.na(logs$val_accuracy)) "NA" else sprintf("%.4f", logs$val_accuracy)))
     }
 
+    .ggml_cb_batch_collect(batch_rec, state)
     for (cb in callbacks) {
       if (is.function(cb$on_epoch_end)) cb$on_epoch_end(epoch, logs, state)
       if (isTRUE(state$stop)) break
     }
+    .ggml_cb_after_epoch(callbacks, epoch, logs, state)
     if (isTRUE(state$stop)) break
   }
+  .ggml_cb_train_end(callbacks, state)
 
   filled <- Filter(Negate(is.null), hist)
   if (length(filled) == 0) {
@@ -482,18 +505,51 @@ nn_check_index_range <- function(x, vocab) {
   }
 }
 
-#' Train a Sequential Model from a Generator
+#' Train a Model from a Generator
 #'
-#' Streaming counterpart of \code{\link{ggml_fit}} for sequential models:
-#' batches are pulled from a generator instead of being sliced out of a matrix
-#' held in memory. Reachable either directly or as
+#' Streaming counterpart of \code{\link{ggml_fit}}: batches are pulled from a
+#' generator instead of being sliced out of a matrix held in memory. Takes
+#' sequential and functional models. Reachable either directly or as
 #' \code{ggml_fit(model, generator = ...)}.
 #'
 #' Batches are given in the same R layout that \code{x} and \code{y} use; the
 #' column-major conversion ggml wants happens internally, which is also what
 #' lets a recorded batch feed batch-norm calibration unchanged.
 #'
-#' @param model A compiled \code{ggml_sequential_model}
+#' \strong{Functional models.} Any number of inputs and outputs. A batch is
+#' \code{list(inputs = list(x1, x2, ...), labels = list(y1, y2, ...))}, or the
+#' plain \code{list(x, y)} for one input and one output. Inputs are in model
+#' input order. Labels are matched to the outputs by name when every label is
+#' named (\code{labels = list(out_a = ya, out_b = yb)}) and by position
+#' otherwise, and every output needs one -- unlike \code{ggml_fit(x, y)} with a
+#' plain matrix \code{y}, nothing is trained implicitly on the last output only.
+#' To leave an output untrained, give it a zero loss weight in
+#' \code{\link{ggml_compile}}. Labels are matrices \code{[N, width]} with the
+#' output's width; class indices are not taken, one-hot encode them (as for
+#' \code{ggml_fit(x, y)}). Each batch is checked before it reaches the graph:
+#' input and label count, equal row counts, widths, numeric type and absence of
+#' \code{NA}/\code{NaN}. Functional models with \code{batch_norm} are refused
+#' for now: their running statistics are calibrated on the training data after
+#' the fit, which a generator cannot replay.
+#'
+#' \strong{Order and batches.} The generator owns the order of its data: there
+#' is no shuffling here, and nothing draws from R's RNG except stochastic
+#' dropout masks. Every batch must hold exactly \code{batch_size} samples; any
+#' other size is an error naming the expected and received sizes. (In-memory
+#' \code{ggml_fit(x, y)} instead drops the remainder that does not fill a last
+#' batch.)
+#'
+#' \strong{Epochs.} \code{epochs} is the number of epochs this call runs, not
+#' the number of the last one (Keras counts the latter). With
+#' \code{initial_epoch = k} the epochs are numbered \code{k + 1} to
+#' \code{k + epochs} everywhere the number is visible: callbacks, learning-rate
+#' schedules, the progress output and the \code{epochs} column of the history.
+#' A finite generator that returns \code{NULL} before \code{steps_per_epoch}
+#' batches is an error naming the step; without \code{steps_per_epoch} the
+#' epoch simply ends there.
+#'
+#' @param model A compiled \code{ggml_sequential_model} or
+#'   \code{ggml_functional_model}
 #' @param epochs Number of epochs to run
 #' @param batch_size Samples per batch. The graph is built for a fixed batch, so
 #'   the generator must yield exactly this many; a short batch is an error
@@ -502,7 +558,9 @@ nn_check_index_range <- function(x, vocab) {
 #' @param callbacks List of callback lists, as for \code{\link{ggml_fit}}
 #' @return The trained model, invisibly.
 #' @seealso \code{\link{ggml_fit_opt_gen}} for the low-level loop this wraps.
-#' @param generator Function of no arguments yielding \code{list(x, y)} for one
+#' @param generator Function of no arguments yielding \code{list(x, y)} (for a
+#'   functional model also the \code{list(inputs =, labels =)} form, see
+#'   Details) for one
 #'   batch, or \code{NULL} to end the epoch. Mutually exclusive with \code{x}/
 #'   \code{y}. Batches are in the same R layout those arguments take, and must
 #'   contain exactly \code{batch_size} samples. A finite generator has to reset
@@ -530,9 +588,22 @@ ggml_fit_generator <- function(model, generator, steps_per_epoch = NULL,
                                calibration_steps = NULL,
                                verbose = 1, callbacks = list()) {
   nn_stop_if_quantized(model, "ggml_fit_generator()")
+  if (inherits(model, "ggml_functional_model")) {
+    if (!is.null(calibration_generator) || !is.null(calibration_steps)) {
+      stop("'calibration_generator'/'calibration_steps' recalibrate batch_norm ",
+           "in sequential models; functional models with batch_norm cannot be ",
+           "trained from a generator yet.", call. = FALSE)
+    }
+    return(nn_fit_functional_generator(
+      model, generator, steps_per_epoch = steps_per_epoch, epochs = epochs,
+      batch_size = batch_size, initial_epoch = initial_epoch,
+      validation_generator = validation_generator,
+      validation_steps = validation_steps, verbose = verbose,
+      callbacks = callbacks))
+  }
   if (!inherits(model, "ggml_sequential_model")) {
-    stop("ggml_fit_generator() currently supports sequential models; the ",
-         "functional API is a later step.", call. = FALSE)
+    stop("ggml_fit_generator() takes a sequential or functional model.",
+         call. = FALSE)
   }
   if (!model$compiled) {
     stop("Model must be compiled before training. Call ggml_compile() first.",
@@ -545,6 +616,7 @@ ggml_fit_generator <- function(model, generator, steps_per_epoch = NULL,
   use_ce_loss <- model$compilation$loss %in%
     c("categorical_crossentropy", "crossentropy", "cross_entropy")
   graph_info <- nn_build_graph(model, batch_size, logits_output = use_ce_loss)
+  .ggml_fit_ctx_push(model, graph_info); on.exit(.ggml_fit_ctx_pop(), add = TRUE)
 
   optimizer_type <- switch(model$compilation$optimizer,
     "adam" = , "adamw" = ggml_opt_optimizer_type_adamw(),
@@ -592,7 +664,8 @@ ggml_fit_generator <- function(model, generator, steps_per_epoch = NULL,
     callbacks = callbacks,
     silent = (verbose == 0),
     weight_decay = model$compilation$weight_decay %||% 0,
-    max_grad_norm = model$compilation$max_grad_norm
+    max_grad_norm = model$compilation$max_grad_norm,
+    dropout_masks = graph_info$dropout_masks
   )
 
   model <- nn_store_trained_weights(model, graph_info)
@@ -661,4 +734,319 @@ ggml_fit_generator <- function(model, generator, steps_per_epoch = NULL,
   } else {
     Reduce(abind_first, parts)
   }
+}
+
+# ============================================================================
+# Functional models
+# ============================================================================
+
+# Internal: batch source over a user generator, for the shared R loop
+# (nn_fit_rloop, R/fit_loop.R). The generator owns the order of its data, so
+# begin_epoch() does nothing and nothing here draws from the R RNG.
+#
+# Every batch is checked before it reaches a tensor: a wrong count, width, type
+# or an NA does not fail in ggml, it trains on garbage or turns the loss into
+# NaN with nothing to say why.
+nn_gen_source <- function(model, generator, validation_generator,
+                          steps_per_epoch, validation_steps,
+                          head_names, head_widths) {
+  n_inputs     <- length(model$inputs)
+  ne_per_input <- vapply(model$inputs, function(inp)
+    as.integer(prod(inp$config$shape)), integer(1))
+  input_names  <- vapply(seq_len(n_inputs), function(i)
+    model$inputs[[i]]$config$name %||% paste0("input ", i), character(1))
+  n_head <- length(head_names)
+
+  where <- function(what, phase, i) sprintf("'%s' (%s batch %d)", what, phase, i)
+
+  check_values <- function(v, label, ctx) {
+    if (!is.numeric(v) && !is.logical(v)) {
+      stop(ctx, ": ", label, " must be numeric; got ", class(v)[1L], ".",
+           call. = FALSE)
+    }
+    if (anyNA(v)) {
+      stop(ctx, ": ", label, " contains NA/NaN; it would turn the loss into ",
+           "NaN.", call. = FALSE)
+    }
+  }
+  n_rows <- function(v) if (is.null(dim(v))) length(v) else dim(v)[1L]
+
+  # Labels in output order. Named labels are matched to the outputs by name;
+  # unnamed ones by position. Every output needs one: a forgotten label would
+  # otherwise leave its head silently untrained.
+  order_labels <- function(labels, ctx) {
+    lnames <- names(labels)
+    if (!is.null(lnames) && all(lnames != "")) {
+      unknown <- setdiff(lnames, head_names)
+      if (length(unknown) > 0L) {
+        stop(ctx, ": label name(s) ", paste(unknown, collapse = ", "),
+             " match no model output. Model outputs: ",
+             paste(head_names, collapse = ", "), ".", call. = FALSE)
+      }
+      missing_out <- setdiff(head_names, lnames)
+      labels <- labels[match(head_names, lnames)]
+    } else {
+      missing_out <- if (length(labels) < n_head)
+        head_names[(length(labels) + 1L):n_head] else character(0)
+      if (length(labels) > n_head) {
+        stop(ctx, ": ", length(labels), " labels for ", n_head,
+             " output(s) (", paste(head_names, collapse = ", "), ").",
+             call. = FALSE)
+      }
+    }
+    if (length(missing_out) > 0L) {
+      stop(ctx, ": a generator must give a label for every output; missing: ",
+           paste(missing_out, collapse = ", "), ". To leave an output ",
+           "untrained, give it a zero loss weight in ggml_compile().",
+           call. = FALSE)
+    }
+    labels
+  }
+
+  to_tensors <- function(b, what, phase, i) {
+    ctx <- where(what, phase, i)
+    inputs <- b$inputs
+    if (length(inputs) != n_inputs) {
+      stop(ctx, ": ", length(inputs), " input(s) for a model with ", n_inputs,
+           " (", paste(input_names, collapse = ", "), ").", call. = FALSE)
+    }
+    labels <- order_labels(b$labels, ctx)
+
+    n <- n_rows(inputs[[1L]])
+    for (k in seq_len(n_inputs)) {
+      xk <- inputs[[k]]
+      check_values(xk, sprintf("input '%s'", input_names[k]), ctx)
+      if (n_rows(xk) != n) {
+        stop(ctx, ": input '", input_names[k], "' has ", n_rows(xk),
+             " row(s), input '", input_names[1L], "' has ", n, ".",
+             call. = FALSE)
+      }
+      if (length(xk) != n * ne_per_input[k]) {
+        stop(ctx, ": input '", input_names[k], "' has ", length(xk) / n,
+             " value(s) per sample, the model input takes ", ne_per_input[k],
+             ".", call. = FALSE)
+      }
+    }
+    for (k in seq_len(n_head)) {
+      yk <- labels[[k]]
+      check_values(yk, sprintf("label '%s'", head_names[k]), ctx)
+      if (length(dim(yk)) > 2L) {
+        stop(ctx, ": label '", head_names[k], "' must be a matrix [N, ",
+             head_widths[k], "], not a ", length(dim(yk)), "-d array.",
+             call. = FALSE)
+      }
+      if (n_rows(yk) != n) {
+        stop(ctx, ": label '", head_names[k], "' has ", n_rows(yk),
+             " row(s), the inputs have ", n, ".", call. = FALSE)
+      }
+      w <- if (is.null(dim(yk))) 1L else ncol(yk)
+      if (w != head_widths[k]) {
+        stop(ctx, ": label '", head_names[k], "' has ", w, " column(s), the ",
+             "output has ", head_widths[k], ".",
+             if (w == 1L && head_widths[k] > 1L)
+               " Class indices are not taken (nor by ggml_fit(x, y)); one-hot encode them."
+             else "",
+             call. = FALSE)
+      }
+    }
+
+    # The batch-size check is the loop's, so it reads the same for every
+    # source; an empty batch still has to get there in one piece.
+    if (n == 0L) return(list(inputs = list(), labels = list(), n = 0L))
+
+    # Same conversion as ggml_fit(x, y): nn_prepare_x() lays out every input,
+    # and the interleaved rows are split back into one vector per input.
+    if (n_inputs == 1L) {
+      x_in <- list(nn_prepare_x(model, inputs[[1L]])$x_ggml)
+    } else {
+      x_in <- nn_gather_inputs_idx(nn_prepare_x(model, inputs)$x_ggml,
+                                   ne_per_input, seq_len(n) - 1L)
+    }
+    y_in <- lapply(labels, function(yk) {
+      if (is.null(dim(yk))) as.numeric(yk) else as.numeric(t(yk))
+    })
+    list(inputs = x_in, labels = y_in, n = n)
+  }
+
+  list(
+    steps = function(phase) {
+      if (phase == "train") {
+        if (is.null(steps_per_epoch)) NA_integer_ else as.integer(steps_per_epoch)
+      } else if (is.null(validation_generator)) {
+        0L
+      } else if (is.null(validation_steps)) {
+        NA_integer_
+      } else {
+        as.integer(validation_steps)
+      }
+    },
+    begin_epoch = function(ep) invisible(NULL),
+    batch = function(phase, i) {
+      what <- if (phase == "train") "generator" else "validation_generator"
+      gen  <- if (phase == "train") generator else validation_generator
+      b <- gen()
+      if (is.null(b)) return(NULL)
+      to_tensors(.gen_parse_batch(b, what), what, phase, i)
+    }
+  )
+}
+
+# Internal: ggml_fit_generator() for a functional model -- any number of inputs
+# and outputs, through the same R loop that ggml_fit(x, y) uses for several
+# inputs. Only the batch source differs.
+nn_fit_functional_generator <- function(model, generator, steps_per_epoch,
+                                        epochs, batch_size, initial_epoch,
+                                        validation_generator, validation_steps,
+                                        verbose, callbacks) {
+  if (!model$compiled) {
+    stop("Model must be compiled before training. Call ggml_compile() first.",
+         call. = FALSE)
+  }
+  if (!is.function(generator)) {
+    stop("'generator' must be a function of no arguments.", call. = FALSE)
+  }
+  if (!is.null(validation_generator) && !is.function(validation_generator)) {
+    stop("'validation_generator' must be a function of no arguments.",
+         call. = FALSE)
+  }
+  check_steps <- function(v, nm) {
+    if (!is.null(v) && (length(v) != 1L || is.na(v) || v < 1 || v != round(v))) {
+      stop("'", nm, "' must be a positive integer.", call. = FALSE)
+    }
+  }
+  check_steps(steps_per_epoch, "steps_per_epoch")
+  check_steps(validation_steps, "validation_steps")
+  if (!is.null(validation_steps) && is.null(validation_generator)) {
+    stop("'validation_steps' given without a 'validation_generator'.",
+         call. = FALSE)
+  }
+  epochs        <- as.integer(epochs)
+  batch_size    <- as.integer(batch_size)
+  initial_epoch <- as.integer(initial_epoch)
+  if (is.na(initial_epoch) || initial_epoch < 0L) {
+    stop("'initial_epoch' must be a non-negative integer.", call. = FALSE)
+  }
+
+  # batch_norm running statistics come from a pass over the training data
+  # after the fit (nn_bn_calibrate_functional), which a generator cannot
+  # replay. Refused rather than leaving the statistics at their initial values.
+  has_bn <- any(vapply(nn_topo_sort(model$outputs), function(n)
+    identical(n$node_type, "batch_norm") &&
+      !(n$id %in% model[["legacy_rms_bn"]]), logical(1)))
+  if (has_bn) {
+    stop("functional models with batch_norm cannot be trained from a ",
+         "generator yet: their running statistics are calibrated on the ",
+         "training data after the fit. Use ggml_fit(model, x, y).",
+         call. = FALSE)
+  }
+
+  loss_spec    <- model$compilation$loss_spec
+  head_names   <- vapply(loss_spec, function(s) s$name, character(1))
+  n_head       <- length(loss_spec)
+  loss_types   <- vapply(loss_spec, function(s) s$loss_type, integer(1))
+  loss_weights <- vapply(loss_spec, function(s) s$weight,    numeric(1))
+  ce_flags     <- vapply(loss_spec, function(s) s$is_ce,     logical(1))
+  optimizer_type <- switch(model$compilation$optimizer,
+    "adam" = , "adamw" = ggml_opt_optimizer_type_adamw(),
+    "sgd"  = ggml_opt_optimizer_type_sgd(),
+    stop("Unsupported optimizer: ", model$compilation$optimizer, call. = FALSE)
+  )
+
+  graph_info <- nn_build_functional_graph(model, batch_size, training = TRUE,
+                                          logits_output = ce_flags)
+  .ggml_fit_ctx_push(model, graph_info); on.exit(.ggml_fit_ctx_pop(), add = TRUE)
+  # Everything this call allocates is released on the way out, an error in the
+  # user's generator included. The weights buffer only on failure: on success
+  # it becomes the model's.
+  done <- FALSE
+  on.exit({
+    ggml_free(graph_info$ctx_compute)
+    if (!done) {
+      ggml_backend_buffer_free(graph_info$buffer)
+      ggml_free(graph_info$ctx_weights)
+    }
+  }, add = TRUE)
+
+  if (length(graph_info$outputs) != n_head) {
+    stop("Model has ", n_head, " compiled output heads but the built graph ",
+         "produced ", length(graph_info$outputs), ".", call. = FALSE)
+  }
+  # Per-sample width of each head, from the graph itself: there is no `y` to
+  # read it from, and the output tensor is what the labels must match.
+  head_widths <- vapply(graph_info$outputs, function(t)
+    as.integer(ggml_nelements(t) %/% batch_size), integer(1))
+
+  init_info <- if (n_head > 1L) {
+    ggml_opt_init_for_fit_multi(
+      sched        = model$compilation$sched,
+      loss_types   = loss_types,
+      loss_weights = loss_weights,
+      labels_offs  = c(0, cumsum(head_widths))[seq_len(n_head)],
+      optimizer    = optimizer_type,
+      opt_period   = 1L,
+      ctx_compute  = graph_info$ctx_compute,
+      inputs       = graph_info$inputs[[1L]],
+      outputs      = graph_info$outputs,
+      weight_decay = model$compilation$weight_decay %||% 0,
+      max_grad_norm = model$compilation$max_grad_norm
+    )
+  } else {
+    ggml_opt_init_for_fit(
+      sched       = model$compilation$sched,
+      loss_type   = loss_types[[1L]],
+      optimizer   = optimizer_type,
+      opt_period  = 1L,
+      ctx_compute = graph_info$ctx_compute,
+      inputs      = graph_info$inputs[[1L]],
+      outputs     = graph_info$outputs[[1L]],
+      weight_decay = model$compilation$weight_decay %||% 0,
+      max_grad_norm = model$compilation$max_grad_norm
+    )
+  }
+  opt_ctx <- init_info$opt_ctx
+  # Registered after the buffers, run before them (after = FALSE).
+  on.exit(ggml_opt_free(opt_ctx), add = TRUE, after = FALSE)
+
+  labels_tensors <- if (n_head > 1L) {
+    lapply(seq_len(n_head), function(i) ggml_opt_labels_i(opt_ctx, i))
+  } else {
+    list(ggml_opt_labels(opt_ctx))
+  }
+
+  src <- nn_gen_source(model, generator, validation_generator,
+                       steps_per_epoch, validation_steps,
+                       head_names, head_widths)
+
+  loop <- nn_fit_rloop(
+    sched          = model$compilation$sched,
+    opt_ctx        = opt_ctx,
+    lr_ud          = init_info$lr_ud,
+    src            = src,
+    input_tensors  = graph_info$inputs,
+    labels_tensors = labels_tensors,
+    dropout_masks  = graph_info$dropout_masks,
+    batch_size     = batch_size,
+    epochs         = epochs,
+    callbacks      = callbacks,
+    verbose        = verbose,
+    head_names     = if (n_head > 1L) head_names,
+    epoch_offset   = initial_epoch
+  )
+
+  model <- nn_store_trained_weights(model, graph_info)
+  model$compilation$ctx_weights <- graph_info$ctx_weights
+  model$compilation$buffer      <- graph_info$buffer
+  done <- TRUE
+
+  model$history <- nn_fit_history(
+    loop$train_loss, loop$train_accuracy, loop$val_loss, loop$val_accuracy,
+    head_names    = if (n_head > 1L) head_names,
+    head_loss     = loop$head_loss,
+    head_acc      = loop$head_accuracy,
+    val_head_loss = loop$val_head_loss,
+    val_head_acc  = loop$val_head_accuracy,
+    drop_accuracy = n_head > 1L,
+    epoch_offset  = initial_epoch)
+
+  invisible(model)
 }

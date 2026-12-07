@@ -20,6 +20,15 @@ Restores a model previously saved with \code{ggml_save_model()}.  The
 returned model is compiled and ready for \code{ggml_predict()} /
 \code{ggml_evaluate()}.  Call \code{ggml_fit()} again to continue training.
 }
+\section{Security}{
+
+The file is read with \code{readRDS()}, which can run code stored in it
+(and a file may carry R functions, e.g. custom layers). Load only files you
+wrote yourself or otherwise trust. For model bytes from elsewhere -- a
+server upload, a shared pin -- use \code{\link{ggml_unserialize_model}},
+whose default mode never runs code.
+}
+
 \examples{
 \donttest{
 model <- ggml_model_sequential() |>

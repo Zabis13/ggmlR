@@ -451,22 +451,16 @@ ggml_backend_tensor_set_data <- function(tensor, data, offset = 0) {
 # writes its batches through ggml_backend_tensor_set_data(), so checking here
 # covers them all. Float tensors take doubles, integers and logicals as they
 # are -- the C side converts each element straight into the float buffer, with
-# no R-side copy to double. I32 tensors want integers, so whole-valued doubles
-# are converted here after the checks.
+# no R-side copy to double. I32 tensors want whole numbers; the C side checks
+# them and converts doubles to int32.
 nn_tensor_values <- function(tensor, data) {
   type <- ggml_tensor_type(tensor)
   if (type == GGML_TYPE_I32) {
+    # NA / whole-number / int32-range checks and the double -> int32
+    # conversion run in C, in one pass (r_i32_index_data).
     if (!is.numeric(data) && !is.logical(data))
       stop("index data must be numeric, got ", class(data)[1L], call. = FALSE)
-    if (anyNA(data))
-      stop("index data has ", sum(is.na(data)), " NA value(s)", call. = FALSE)
-    if (is.integer(data)) return(data)
-    if (any(data != trunc(data)))
-      stop("index data must be whole numbers; found e.g. ",
-           data[which(data != trunc(data))[1L]], call. = FALSE)
-    if (any(abs(data) > .Machine$integer.max))
-      stop("index data is outside the 32-bit integer range", call. = FALSE)
-    return(as.integer(data))
+    return(data)
   }
   if (type == GGML_TYPE_I64) {
     # R has no int64: doubles carry it, exact only within +-2^53

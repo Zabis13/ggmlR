@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <math.h>
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -2369,6 +2370,54 @@ static void r_numeric_ptrs(SEXP x, const double ** dx, const int ** ix) {
     }
 }
 
+// Index data for an I32 tensor, checked in one pass and returned as int32.
+// Rules (and error texts) match the former R-side checks, plus the 1-based
+// position of the first offending element:
+//   NA / NaN first, then a fractional value, then the int32 range. The range
+//   is [-2147483647, 2147483647]: -2147483648 is NA_INTEGER in R, and +-Inf
+//   lands here too (trunc(Inf) == Inf, so it is not "fractional").
+// INTSXP / LGLSXP are passed through without a copy (NA_LOGICAL ==
+// NA_INTEGER). For REALSXP the converted values go to an R_alloc buffer,
+// freed by R even when an error longjmps out; the tensor is written only
+// after the whole vector has passed.
+static const int32_t * r_i32_index_data(SEXP x, R_xlen_t n) {
+    R_xlen_t first_na = -1, n_na = 0, first_frac = -1, first_range = -1;
+    if (TYPEOF(x) == INTSXP || TYPEOF(x) == LGLSXP) {
+        const int * v = INTEGER(x);
+        for (R_xlen_t i = 0; i < n; i++) {
+            if (v[i] == NA_INTEGER) { if (first_na < 0) first_na = i; n_na++; }
+        }
+        if (n_na > 0)
+            error("index data has %lld NA value(s) (element %lld)",
+                  (long long) n_na, (long long) first_na + 1);
+        return (const int32_t *) v;
+    }
+    if (TYPEOF(x) != REALSXP)
+        error("index data must be numeric, got %s", type2char(TYPEOF(x)));
+    const double * v = REAL(x);
+    int32_t * out = (int32_t *) R_alloc((size_t) (n > 0 ? n : 1), sizeof(int32_t));
+    for (R_xlen_t i = 0; i < n; i++) {
+        double d = v[i];
+        if (ISNAN(d)) { if (first_na < 0) first_na = i; n_na++; continue; }
+        if (d != trunc(d)) { if (first_frac < 0) first_frac = i; continue; }
+        if (d < -2147483647.0 || d > 2147483647.0) {
+            if (first_range < 0) first_range = i;
+            continue;
+        }
+        out[i] = (int32_t) d;
+    }
+    if (n_na > 0)
+        error("index data has %lld NA value(s) (element %lld)",
+              (long long) n_na, (long long) first_na + 1);
+    if (first_frac >= 0)
+        error("index data must be whole numbers; found e.g. %.15g (element %lld)",
+              v[first_frac], (long long) first_frac + 1);
+    if (first_range >= 0)
+        error("index data is outside the 32-bit integer range (element %lld)",
+              (long long) first_range + 1);
+    return out;
+}
+
 SEXP R_ggml_backend_tensor_set(SEXP tensor_ptr, SEXP data_sexp, SEXP offset_sexp) {
     struct ggml_tensor * tensor = (struct ggml_tensor *) R_ExternalPtrAddr(tensor_ptr);
 
@@ -2408,11 +2457,10 @@ SEXP R_ggml_backend_tensor_set(SEXP tensor_ptr, SEXP data_sexp, SEXP offset_sexp
         ggml_backend_tensor_set(tensor, buffer, offset, size);
         free(buffer);
     } else if (tensor->type == GGML_TYPE_I32) {
-        int n = length(data_sexp);
-        size_t size = n * sizeof(int32_t);
-
-        int * r_data = INTEGER(data_sexp);
-        ggml_backend_tensor_set(tensor, r_data, offset, size);
+        R_xlen_t n = XLENGTH(data_sexp);
+        const int32_t * vals = r_i32_index_data(data_sexp, n);
+        if (n > 0)
+            ggml_backend_tensor_set(tensor, vals, offset, (size_t) n * sizeof(int32_t));
     } else if (tensor->type == GGML_TYPE_F16) {
         int n = length(data_sexp);
         size_t size = n * sizeof(ggml_fp16_t);
@@ -5741,6 +5789,43 @@ SEXP R_ggml_cross_entropy_loss_back(SEXP ctx_ptr, SEXP a_ptr, SEXP b_ptr, SEXP c
     return R_MakeExternalPtr(result, R_NilValue, R_NilValue);
 }
 
+// Generalised cross-entropy (ggmlR extension): sparse/dense labels, label
+// smoothing, focal term, per-class alpha. alpha_ptr may be NULL.
+SEXP R_ggml_cross_entropy_loss_ext(SEXP ctx_ptr, SEXP a_ptr, SEXP b_ptr, SEXP c_ptr,
+                                   SEXP eps_sexp, SEXP gamma_sexp) {
+    struct ggml_context * ctx = (struct ggml_context *) R_ExternalPtrAddr(ctx_ptr);
+    struct ggml_tensor * a = (struct ggml_tensor *) R_ExternalPtrAddr(a_ptr);
+    struct ggml_tensor * b = (struct ggml_tensor *) R_ExternalPtrAddr(b_ptr);
+    struct ggml_tensor * c = Rf_isNull(c_ptr) ? NULL : (struct ggml_tensor *) R_ExternalPtrAddr(c_ptr);
+    if (ctx == NULL || a == NULL || b == NULL || (!Rf_isNull(c_ptr) && c == NULL)) {
+        error("Invalid pointer");
+    }
+    struct ggml_tensor * result = ggml_cross_entropy_loss_ext(ctx, a, b, c,
+        (float) asReal(eps_sexp), (float) asReal(gamma_sexp));
+    if (result == NULL) {
+        error("Failed to create cross_entropy_loss_ext operation");
+    }
+    return R_MakeExternalPtr(result, R_NilValue, R_NilValue);
+}
+
+SEXP R_ggml_cross_entropy_loss_ext_back(SEXP ctx_ptr, SEXP a_ptr, SEXP b_ptr, SEXP c_ptr,
+                                        SEXP d_ptr, SEXP eps_sexp, SEXP gamma_sexp) {
+    struct ggml_context * ctx = (struct ggml_context *) R_ExternalPtrAddr(ctx_ptr);
+    struct ggml_tensor * a = (struct ggml_tensor *) R_ExternalPtrAddr(a_ptr);
+    struct ggml_tensor * b = (struct ggml_tensor *) R_ExternalPtrAddr(b_ptr);
+    struct ggml_tensor * c = Rf_isNull(c_ptr) ? NULL : (struct ggml_tensor *) R_ExternalPtrAddr(c_ptr);
+    struct ggml_tensor * d = (struct ggml_tensor *) R_ExternalPtrAddr(d_ptr);
+    if (ctx == NULL || a == NULL || b == NULL || d == NULL || (!Rf_isNull(c_ptr) && c == NULL)) {
+        error("Invalid pointer");
+    }
+    struct ggml_tensor * result = ggml_cross_entropy_loss_ext_back(ctx, a, b, c, d,
+        (float) asReal(eps_sexp), (float) asReal(gamma_sexp));
+    if (result == NULL) {
+        error("Failed to create cross_entropy_loss_ext_back operation");
+    }
+    return R_MakeExternalPtr(result, R_NilValue, R_NilValue);
+}
+
 // Cumulative sum
 SEXP R_ggml_cumsum(SEXP ctx_ptr, SEXP a_ptr) {
     struct ggml_context * ctx = (struct ggml_context *) R_ExternalPtrAddr(ctx_ptr);
@@ -5799,6 +5884,108 @@ SEXP R_ggml_graph_set_matmul_prec(SEXP graph_ptr, SEXP prec) {
             n++;
         }
     }
+    return ScalarInteger(n);
+}
+
+// ggmlR: mark every MUL_MAT / FLASH_ATTN_EXT reachable from `outputs` (a list of
+// tensor pointers) with precision `prec`. For training graphs, which exist only
+// as output tensors until ggml-opt builds gf/gb_grad/gb_opt: those graphs share
+// these tensor objects (ggml_graph_dup copies node pointers), and the MUL_MAT
+// backward emits OUT_PROD only, so marking the forward is enough.
+//
+// Iterative DFS (explicit stack; a deep functional model would overflow the C
+// stack with recursion) with a visited set keyed by tensor pointer. All memory
+// comes from R_alloc, which R releases on every exit path including errors.
+// Idempotent: returns the number of matching nodes reached, each counted once,
+// whether or not it was already marked.
+typedef struct {
+    const void ** slots;
+    size_t        cap;   // power of two
+    size_t        n;
+} r_ptr_set;
+
+static size_t r_ptr_set_slot(const r_ptr_set * s, const void * p) {
+    uint64_t x = (uint64_t) (uintptr_t) p;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+    return (size_t) (x & (uint64_t) (s->cap - 1));
+}
+
+static void r_ptr_set_init(r_ptr_set * s, size_t cap) {
+    s->cap   = cap;
+    s->n     = 0;
+    s->slots = (const void **) R_alloc(cap, sizeof(void *));
+    memset(s->slots, 0, cap * sizeof(void *));
+}
+
+// Returns 1 if p was inserted, 0 if it was already there.
+static int r_ptr_set_insert(r_ptr_set * s, const void * p) {
+    if (2 * (s->n + 1) > s->cap) {
+        r_ptr_set bigger;
+        r_ptr_set_init(&bigger, s->cap * 2);
+        for (size_t i = 0; i < s->cap; i++) {
+            if (s->slots[i]) {
+                size_t j = r_ptr_set_slot(&bigger, s->slots[i]);
+                while (bigger.slots[j]) j = (j + 1) & (bigger.cap - 1);
+                bigger.slots[j] = s->slots[i];
+                bigger.n++;
+            }
+        }
+        *s = bigger;
+    }
+    size_t i = r_ptr_set_slot(s, p);
+    while (s->slots[i]) {
+        if (s->slots[i] == p) return 0;
+        i = (i + 1) & (s->cap - 1);
+    }
+    s->slots[i] = p;
+    s->n++;
+    return 1;
+}
+
+SEXP R_ggml_mark_matmul_prec(SEXP outputs, SEXP prec) {
+    if (TYPEOF(outputs) != VECSXP) error("'outputs' must be a list of tensors");
+    const enum ggml_prec p = (enum ggml_prec) asInteger(prec);
+
+    r_ptr_set seen;
+    r_ptr_set_init(&seen, 1024);
+    size_t cap = 1024, top = 0;
+    struct ggml_tensor ** stack = (struct ggml_tensor **) R_alloc(cap, sizeof(*stack));
+
+    // Pushes t if it is new; grows the stack by doubling.
+    #define R_MARK_PUSH(t) do {                                                   \
+        struct ggml_tensor * t_ = (t);                                            \
+        if (t_ && r_ptr_set_insert(&seen, t_)) {                                  \
+            if (top == cap) {                                                     \
+                struct ggml_tensor ** s2_ = (struct ggml_tensor **)               \
+                    R_alloc(cap * 2, sizeof(*stack));                             \
+                memcpy(s2_, stack, cap * sizeof(*stack));                         \
+                stack = s2_; cap *= 2;                                            \
+            }                                                                     \
+            stack[top++] = t_;                                                    \
+        }                                                                         \
+    } while (0)
+
+    for (R_xlen_t k = 0; k < XLENGTH(outputs); k++) {
+        struct ggml_tensor * t = (struct ggml_tensor *)
+            r_ptr_required(VECTOR_ELT(outputs, k), "output tensor");
+        R_MARK_PUSH(t);
+    }
+
+    int n = 0;
+    while (top > 0) {
+        struct ggml_tensor * t = stack[--top];
+        if (t->op == GGML_OP_MUL_MAT) {
+            ggml_mul_mat_set_prec(t, p);
+            n++;
+        } else if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            ggml_flash_attn_ext_set_prec(t, p);
+            n++;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) R_MARK_PUSH(t->src[i]);
+        R_MARK_PUSH(t->view_src);
+    }
+    #undef R_MARK_PUSH
+
     return ScalarInteger(n);
 }
 

@@ -1,17 +1,27 @@
 # ============================================================================
 # Marshal helpers for mlr3 integration
 #
-# Container format (version 1):
+# Container format (version 2):
 #   list(
 #     format        = "ggmlR.marshal",
-#     version       = 1L,
+#     version       = 2L,
 #     api           = "sequential" | "functional",
+#     backend       = "cpu" | "gpu",
 #     ggmlR_version = <package_version>,
 #     R_version     = <R_version>,
 #     created       = <POSIXct>,
-#     sha256        = <hex string>,
-#     payload       = <raw vector: bytes of the RDS produced by ggml_save_model>
+#     sha256        = NA (version 1 only; version 2 carries a CRC-32 in the
+#                     payload's own envelope),
+#     payload       = <raw vector: ggml_serialize_model(model, allow_code = TRUE)>
 #   )
+#
+# Version 1 (still read) held the bytes of the RDS file ggml_save_model()
+# writes, checked with SHA-256 when digest was installed.
+#
+# Marshaling moves a model between the R processes of one user (mlr3 parallel
+# resampling and tuning), so the payload is read back with trusted = TRUE:
+# custom layers (R functions) travel too. For bytes from elsewhere use
+# ggml_unserialize_model() in its default, safe mode.
 #
 # The ggml_marshal_model()/ggml_unmarshal_model() helpers below cover sequential
 # and functional models. Autograd (ag_sequential) learner models are marshaled
@@ -20,26 +30,30 @@
 # ============================================================================
 
 GGML_MARSHAL_FORMAT  <- "ggmlR.marshal"
-GGML_MARSHAL_VERSION <- 1L
+GGML_MARSHAL_VERSION <- 2L
 
 #' Marshal a ggmlR model to an in-memory container
 #'
 #' Serializes a trained sequential or functional ggmlR model into a
-#' self-describing raw container suitable for transport between R sessions or
+#' self-describing container suitable for transport between R sessions or
 #' parallel workers (e.g. for \pkg{mlr3} parallel resampling and tuning).
 #'
-#' The container wraps the bytes produced by \code{\link{ggml_save_model}}
-#' together with a format tag, schema version, package/R versions, a SHA-256
-#' integrity checksum, and a timestamp. Autograd modules are \strong{not}
-#' supported in this version and cause the function to signal an error; the
-#' mlr3 learners catch this and fall back to \code{marshaled = FALSE}.
+#' The payload is \code{\link{ggml_serialize_model}(model, allow_code = TRUE)}
+#' -- with its own envelope (format versions, length, CRC-32) -- plus the
+#' package and R versions and a timestamp. Because \code{allow_code = TRUE},
+#' models with custom layers are carried too, and
+#' \code{\link{ggml_unmarshal_model}} reads them back in trusted mode: a
+#' marshaled container is for moving your own model between your own
+#' processes, not for data from elsewhere. Autograd modules are \strong{not}
+#' supported and cause an error; the mlr3 learners catch this and fall back to
+#' \code{marshaled = FALSE}.
 #'
 #' @param model A compiled \code{ggml_sequential_model} or
 #'   \code{ggml_functional_model}.
 #' @return A named list with class \code{"ggmlR_marshaled"} containing the
 #'   serialized payload and metadata. Pass it to
 #'   \code{\link{ggml_unmarshal_model}} to reconstruct the model.
-#' @seealso \code{\link{ggml_unmarshal_model}}, \code{\link{ggml_save_model}}
+#' @seealso \code{\link{ggml_unmarshal_model}}, \code{\link{ggml_serialize_model}}
 #' @export
 ggml_marshal_model <- function(model) {
   api <- if (inherits(model, "ggml_sequential_model")) {
@@ -54,22 +68,6 @@ ggml_marshal_model <- function(model) {
 
   backend_str <- if (!is.null(model$compilation$cpu_backend)) "gpu" else "cpu"
 
-  # Unique per-call tmpdir to avoid collisions in parallel workers
-  dir <- tempfile(pattern = "ggmlR_marshal_")
-  dir.create(dir, recursive = TRUE, mode = "0700")
-  on.exit(unlink(dir, recursive = TRUE, force = TRUE), add = TRUE)
-
-  file <- file.path(dir, "model.rds")
-  ggml_save_model(model, file)
-
-  payload <- readBin(file, what = "raw", n = file.info(file)$size)
-
-  sha <- if (requireNamespace("digest", quietly = TRUE)) {
-    digest::digest(payload, algo = "sha256", serialize = FALSE)
-  } else {
-    NA_character_
-  }
-
   out <- list(
     format        = GGML_MARSHAL_FORMAT,
     version       = GGML_MARSHAL_VERSION,
@@ -78,8 +76,8 @@ ggml_marshal_model <- function(model) {
     ggmlR_version = utils::packageVersion("ggmlR"),
     R_version     = getRversion(),
     created       = Sys.time(),
-    sha256        = sha,
-    payload       = payload
+    sha256        = NA_character_,
+    payload       = ggml_serialize_model(model, allow_code = TRUE)
   )
   class(out) <- "ggmlR_marshaled"
   out
@@ -88,36 +86,32 @@ ggml_marshal_model <- function(model) {
 #' Unmarshal a ggmlR model from an in-memory container
 #'
 #' Reconstructs a ggmlR model previously produced by
-#' \code{\link{ggml_marshal_model}}. Validates the container's format tag,
-#' schema version, and (if \pkg{digest} is installed) the SHA-256 checksum of
-#' the payload before deserializing.
+#' \code{\link{ggml_marshal_model}}. Validates the container's format tag and
+#' version; the payload's own envelope (version 2) is checked for length and
+#' CRC-32 before it is decoded. Version 1 containers (an RDS payload with an
+#' optional SHA-256) are still read.
+#'
+#' The payload is read in trusted mode: it may hold R functions (custom
+#' layers), which run on load. Unmarshal only containers your own processes
+#' produced.
 #'
 #' @param x A \code{"ggmlR_marshaled"} container.
-#' @param backend Backend selection passed through to
-#'   \code{\link{ggml_load_model}}. Default \code{NULL}: a model trained
-#'   on the CPU loads on the CPU; one trained on the GPU loads with
-#'   \code{"auto"} (GPU if available, else CPU).
+#' @param backend Backend selection for the restored model. Default
+#'   \code{NULL}: a model trained on the CPU loads on the CPU; one trained on
+#'   the GPU loads with \code{"auto"} (GPU if available, else CPU).
 #' @return A compiled ggmlR model object (sequential or functional).
-#' @seealso \code{\link{ggml_marshal_model}}, \code{\link{ggml_load_model}}
+#' @seealso \code{\link{ggml_marshal_model}}, \code{\link{ggml_unserialize_model}}
 #' @export
 ggml_unmarshal_model <- function(x, backend = NULL) {
   if (!is.list(x) || !identical(x$format, GGML_MARSHAL_FORMAT)) {
     stop("ggml_unmarshal_model(): input is not a ggmlR marshaled container.")
   }
-  if (!identical(x$version, GGML_MARSHAL_VERSION)) {
+  if (!isTRUE(x$version %in% c(1L, GGML_MARSHAL_VERSION))) {
     stop("ggml_unmarshal_model(): unsupported container version ", x$version,
-         " (this ggmlR supports version ", GGML_MARSHAL_VERSION, ").")
+         " (this ggmlR supports versions 1 and ", GGML_MARSHAL_VERSION, ").")
   }
   if (!is.raw(x$payload) || length(x$payload) == 0L) {
     stop("ggml_unmarshal_model(): container payload is empty or not raw.")
-  }
-
-  if (!is.na(x$sha256) && requireNamespace("digest", quietly = TRUE)) {
-    got <- digest::digest(x$payload, algo = "sha256", serialize = FALSE)
-    if (!identical(got, x$sha256)) {
-      stop("ggml_unmarshal_model(): SHA-256 checksum mismatch - ",
-           "container payload is corrupted.")
-    }
   }
 
   # A model trained on the GPU comes back with "auto": the GPU where there is
@@ -128,6 +122,19 @@ ggml_unmarshal_model <- function(x, backend = NULL) {
     (if (identical(x$backend, "cpu")) "cpu" else "auto")
   if (identical(resolved_backend, "gpu")) resolved_backend <- "vulkan"
 
+  if (identical(x$version, GGML_MARSHAL_VERSION)) {
+    return(ggml_unserialize_model(x$payload, backend = resolved_backend,
+                                  trusted = TRUE))
+  }
+
+  # Version 1: the bytes of an RDS file from ggml_save_model().
+  if (!is.na(x$sha256) && requireNamespace("digest", quietly = TRUE)) {
+    got <- digest::digest(x$payload, algo = "sha256", serialize = FALSE)
+    if (!identical(got, x$sha256)) {
+      stop("ggml_unmarshal_model(): SHA-256 checksum mismatch - ",
+           "container payload is corrupted.")
+    }
+  }
   dir <- tempfile(pattern = "ggmlR_unmarshal_")
   dir.create(dir, recursive = TRUE, mode = "0700")
   on.exit(unlink(dir, recursive = TRUE, force = TRUE), add = TRUE)
@@ -137,6 +144,7 @@ ggml_unmarshal_model <- function(x, backend = NULL) {
 
   ggml_load_model(file, backend = resolved_backend)
 }
+
 
 # ---------------------------------------------------------------------------
 # S3 methods for mlr3's marshal_model / unmarshal_model generics

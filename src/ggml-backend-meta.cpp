@@ -1110,6 +1110,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_CROSS_ENTROPY_LOSS_BACK: {
                 split_state = handle_per_row(src_ss);
             } break;
+            // DIVERGENCE (ggmlR-only op): sparse I32 labels / alpha do not
+            // share the logits' shape, so per-row splitting does not apply;
+            // treat it like a custom op.
+            case GGML_OP_CROSS_ENTROPY_LOSS_EXT:
+            case GGML_OP_CROSS_ENTROPY_LOSS_EXT_BACK: {
+                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+            } break;
             case GGML_OP_OPT_STEP_ADAMW:
             case GGML_OP_OPT_STEP_SGD:
             case GGML_OP_GLU: {

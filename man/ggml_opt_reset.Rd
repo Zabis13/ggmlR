@@ -17,6 +17,13 @@ NULL invisibly
 \description{
 Resets gradients to zero, initializes loss, and optionally resets optimizer state.
 }
+\details{
+The shuffle RNG is not reset: once seeded (at the first
+\code{\link{ggml_opt_dataset_shuffle}} on the context) it continues its
+stream. A reused context therefore shuffles differently from a fresh one
+created under the same \code{set.seed()}; create a new context for an
+exactly repeated order.
+}
 \seealso{
 \link{ggmlR-optimization}
 }

@@ -331,7 +331,7 @@ test_that("dp_train: 1 replica converges on simple regression", {
     n_gpu = 1L, n_iter = 60L, lr = 1e-2, verbose = FALSE
   )
 
-  expect_named(result, c("params", "loss_history", "model", "optimizer"))
+  expect_named(result, c("params", "loss_history", "model", "optimizer", "scheduler"))
   expect_length(result$loss_history, 60L)
   expect_lt(mean(tail(result$loss_history, 10)), result$loss_history[1])
 })
@@ -356,7 +356,7 @@ test_that("dp_train: 2 replicas — initial weight sync and no NaN", {
     target_fn  = function(s) s$y,
     n_gpu = 2L, n_iter = 8L, lr = 1e-2, verbose = FALSE
   )
-  expect_named(result, c("params", "loss_history", "model", "optimizer"))
+  expect_named(result, c("params", "loss_history", "model", "optimizer", "scheduler"))
   expect_length(result$loss_history, 8L)
   expect_false(any(is.nan(result$loss_history)))
 })
@@ -421,4 +421,42 @@ test_that("dp_train: optimizer argument is validated", {
   expect_error(dp_run(n_iter = 1L, optimizer = optimizer_sgd(list())), "must be a function")
   expect_error(dp_run(n_iter = 1L, optimizer = function(p) list(step = function(g) NULL)),
                "zero_grad")
+})
+
+# ---- dp_train: LR scheduler from the factory ----
+
+test_that("dp_train: list(optimizer, scheduler) steps the scheduler per iteration", {
+  res <- dp_run(n_iter = 3L, optimizer = function(p) {
+    o <- optimizer_sgd(p, lr = 0.1)
+    list(optimizer = o, scheduler = lr_scheduler_step(o, step_size = 1L, gamma = 0.5))
+  })
+  expect_s3_class(res$scheduler, "lr_scheduler_step")
+  expect_equal(res$optimizer$lr, 0.1 * 0.5^3)
+  expect_identical(res$scheduler$last_epoch, 3L)
+})
+
+test_that("dp_train: the scheduled lr is the one each step uses", {
+  # Two SGD steps by hand: lr 0.1, then 0.05 after one scheduler step.
+  res <- dp_run(n_iter = 2L, optimizer = function(p) {
+    o <- optimizer_sgd(p, lr = 0.1)
+    list(optimizer = o, scheduler = lr_scheduler_step(o, step_size = 1L, gamma = 0.5))
+  })
+  W <- matrix(c(0.2, -0.1, 0.3, 0.05, -0.2, 0.1), 2L, 3L)
+  x <- dp_one_sample[[1]]$x; y <- dp_one_sample[[1]]$y
+  for (lr in c(0.1, 0.05)) W <- W - lr * 2 * (W %*% x - y) %*% t(x) / length(y)
+  expect_equal(ggmlR:::.ag_data(res$params$W), W, tolerance = 1e-5)
+})
+
+test_that("dp_train: no scheduler leaves result$scheduler NULL", {
+  a <- dp_run(n_iter = 2L, optimizer = function(p) optimizer_sgd(p, lr = 0.1))
+  expect_null(a$scheduler)
+  b <- dp_run(n_iter = 2L, optimizer = function(p) list(optimizer = optimizer_sgd(p, lr = 0.1)))
+  expect_null(b$scheduler)
+  expect_equal(ggmlR:::.ag_data(a$params$W), ggmlR:::.ag_data(b$params$W))
+})
+
+test_that("dp_train: a scheduler without $step() is refused", {
+  expect_error(dp_run(n_iter = 1L, optimizer = function(p)
+                 list(optimizer = optimizer_sgd(p, lr = 0.1), scheduler = list())),
+               "must have a \\$step\\(\\) method")
 })

@@ -4759,7 +4759,8 @@ ggml_ssm_conv_back <- function(ctx, sx, c, grad) {
 #' @param B Input projection, as passed to the forward scan
 #' @param C Output projection, as passed to the forward scan
 #' @param ids Sequence-to-state mapping, as passed to the forward scan
-#' @param grad Gradient w.r.t. the packed forward result
+#' @param grad Gradient w.r.t. the packed forward result: outputs, then all
+#'   \code{K} snapshot slots (\code{K} is read from its length)
 #' @return A flat tensor holding the six gradients, concatenated
 #' @seealso \code{\link{ggml_ssm_scan}}
 #' @export
@@ -4798,10 +4799,11 @@ ggml_ssm_scan_back <- function(ctx, s, x, dt, A, B, C, ids, grad) {
 #' wrong silently reads the state as output.
 #'
 #' @section Training:
-#' Differentiable with \code{K = 1}: the backward graph reaches
-#' \code{\link{ggml_ssm_scan_back}}, on the CPU and Vulkan. \code{K > 1} is for
-#' inference only -- the snapshots serve rollback, and a backward over them
-#' stops with an error.
+#' Differentiable for every \code{K}: the backward graph reaches
+#' \code{\link{ggml_ssm_scan_back}}, on the CPU and Vulkan. With \code{K > 1}
+#' a loss on a snapshot slot reaches the inputs too: the gradient of slot
+#' \code{k} joins the backward pass at the token whose state it holds.
+#' Slots older than the sequence were never written and get no gradient.
 #'
 #' @param ctx GGML context
 #' @param s Initial states, \code{[d_state, head_dim, n_head, n_seqs_total]}
@@ -4815,8 +4817,7 @@ ggml_ssm_scan_back <- function(ctx, s, x, dt, A, B, C, ids, grad) {
 #'   slot 0 is the final state, slot \code{k} the state \code{k} tokens before
 #'   the end, each slot a block of \code{[d_state, head_dim, n_head, n_seqs]}.
 #'   Slots older than the sequence are left untouched. \code{K > 1} needs a
-#'   Mamba-2 \code{A} and is for inference only (the backward needs
-#'   \code{K = 1}).
+#'   Mamba-2 \code{A}; it is differentiable like \code{K = 1}.
 #' @return A flat tensor: outputs followed by the \code{K} state snapshots
 #'   (with \code{K = 1}, the final states)
 #' @seealso \code{\link{ggml_ssm_scan_output}}, \code{\link{ggml_ssm_scan_state}},
@@ -5129,6 +5130,82 @@ ggml_cross_entropy_loss <- function(ctx, a, b) {
 #' @export
 ggml_cross_entropy_loss_back <- function(ctx, a, b, c) {
   .Call("R_ggml_cross_entropy_loss_back", ctx, a, b, c, PACKAGE = "ggmlR")
+}
+
+#' Generalised Cross-Entropy Loss (Graph)
+#'
+#' Cross-entropy with sparse or dense labels, label smoothing, a focal term and
+#' per-class weights, in one numerically stable op (computed through
+#' log-softmax, so logits of any magnitude are safe).
+#'
+#' With \eqn{p = \mathrm{softmax}(a)} over the first dimension (\eqn{C}
+#' classes) and \eqn{N} rows, the target distribution is
+#' \deqn{q_c = y_c (1 - \epsilon) + \epsilon / C}
+#' for dense labels \eqn{y}, and the same with \eqn{y} the one-hot of the index
+#' for sparse labels. The loss is
+#' \deqn{L = -\frac{1}{N} \sum_{rows} \sum_c \alpha_c\, q_c\, (1 - p_c)^\gamma \log p_c.}
+#'
+#' \itemize{
+#'   \item \code{eps = 0, gamma = 0, alpha = NULL} is exactly
+#'     \code{\link{ggml_cross_entropy_loss}}.
+#'   \item The focal factor is applied to every class with weight \eqn{q_c}
+#'     (the Keras \code{CategoricalFocalCrossentropy} convention), not only to
+#'     the true class; the two conventions agree only when \code{eps = 0}.
+#'   \item Dense labels are not normalised: they need not sum to 1.
+#'   \item A sparse label outside \code{[0, C)} makes its row contribute 0 to
+#'     the loss and the gradient (it is never read out of bounds); the row still
+#'     counts in \eqn{N}.
+#'   \item Any \code{gamma >= 0} is allowed, including \code{0 < gamma < 1}.
+#' }
+#'
+#' Differentiable with respect to \code{a} only; requesting a gradient for the
+#' labels or \code{alpha} is an error.
+#'
+#' On Vulkan this op currently runs through the CPU fallback (logits are copied
+#' to the host and back each step), so GPU timings with it are not
+#' representative yet.
+#'
+#' @param ctx GGML context
+#' @param a Logits, F32 \code{[C, ...]}
+#' @param b Labels: I32 tensor with one 0-based class index per row of
+#'   \code{a} (sparse), or F32 tensor with the shape of \code{a} (dense)
+#' @param alpha Per-class weights, F32 tensor with \code{C} elements, or
+#'   \code{NULL} for all ones
+#' @param eps Label smoothing in \code{[0, 1]}
+#' @param gamma Focal exponent, \code{>= 0}
+#' @return A scalar tensor holding the loss
+#' @seealso \code{\link{ggml_cross_entropy_loss}},
+#'   \code{\link{ggml_cross_entropy_loss_ext_back}}
+#' @export
+ggml_cross_entropy_loss_ext <- function(ctx, a, b, alpha = NULL,
+                                        eps = 0, gamma = 0) {
+  stopifnot(is.numeric(eps), length(eps) == 1L, is.finite(eps),
+            eps >= 0, eps <= 1,
+            is.numeric(gamma), length(gamma) == 1L, is.finite(gamma),
+            gamma >= 0)
+  .Call("R_ggml_cross_entropy_loss_ext", ctx, a, b, alpha,
+        as.numeric(eps), as.numeric(gamma), PACKAGE = "ggmlR")
+}
+
+#' Generalised Cross-Entropy Loss Backward (Graph)
+#'
+#' Gradient node for \code{\link{ggml_cross_entropy_loss_ext}} with respect to
+#' the logits. \code{ggml_build_backward_expand()} inserts it automatically;
+#' it is exposed for hand-built backward graphs.
+#'
+#' @inheritParams ggml_cross_entropy_loss_ext
+#' @param grad Upstream gradient of the loss (scalar)
+#' @return Gradient w.r.t. the logits, same shape as \code{a}
+#' @seealso \code{\link{ggml_cross_entropy_loss_ext}}
+#' @export
+ggml_cross_entropy_loss_ext_back <- function(ctx, a, b, alpha = NULL, grad,
+                                             eps = 0, gamma = 0) {
+  stopifnot(is.numeric(eps), length(eps) == 1L, is.finite(eps),
+            eps >= 0, eps <= 1,
+            is.numeric(gamma), length(gamma) == 1L, is.finite(gamma),
+            gamma >= 0)
+  .Call("R_ggml_cross_entropy_loss_ext_back", ctx, a, b, alpha, grad,
+        as.numeric(eps), as.numeric(gamma), PACKAGE = "ggmlR")
 }
 
 #' Cumulative Sum (Graph)

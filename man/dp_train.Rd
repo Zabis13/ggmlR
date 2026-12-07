@@ -58,7 +58,13 @@ called once, after the replicas exist, with the parameters of replica 0
 (a ready optimizer object cannot be passed, since those parameters are
 created inside \code{dp_train()}).  The result must have \code{$step()}
 and \code{$zero_grad()} methods.  \code{NULL} (default) uses
-\code{optimizer_adam(params, lr = lr)}.}
+\code{optimizer_adam(params, lr = lr)}.  To schedule the learning rate
+the factory returns \code{list(optimizer = , scheduler = )} instead, the
+scheduler built on that optimizer, e.g.
+\code{function(p) { o <- optimizer_adam(p, lr = 1e-3); list(optimizer = o,
+scheduler = lr_scheduler_cosine(o, T_max = 100L)) }}; its \code{$step()}
+is called once per iteration, after the optimizer step (so step-based
+schedulers count iterations, not epochs).}
 }
 \value{
 A list with:
@@ -70,6 +76,8 @@ A list with:
       count) is bound to the parameters of replica 0, i.e. to
       \code{params} / \code{model} above; keep using it with that model
       to continue training.}
+    \item{\code{scheduler}}{The scheduler, or \code{NULL} when the factory
+      returned an optimizer alone.}
   }
 }
 \description{

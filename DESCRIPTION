@@ -1,7 +1,7 @@
 Package: ggmlR
 Type: Package
 Title: 'GGML' Tensor Operations for Machine Learning
-Version: 0.9.2
+Version: 0.9.3
 Authors@R: c(
     person("Yuri", "Baramykov",
         email = "lbsbmsu@mail.ru",
@@ -69,7 +69,12 @@ Suggests:
     withr,
     hardhat,
     recipes (>= 1.1.0),
-    mlr3pipelines
+    mlr3pipelines,
+    plumber,
+    jsonlite,
+    vetiver,
+    bundle,
+    pins
 VignetteBuilder: knitr, rmarkdown
 RoxygenNote: 7.3.3
 Config/testthat/edition: 3

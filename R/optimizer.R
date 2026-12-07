@@ -43,6 +43,16 @@
 #'     a single-unit binary output. Inputs are clamped away from 0 and 1
 #'     internally, since \code{log(0)} would otherwise poison the whole
 #'     batch.}
+#'   \item{\code{ggml_opt_loss_type_sparse_cross_entropy()}}{Cross entropy
+#'     with class-index labels: one 0-based index per output row instead of a
+#'     one-hot row. Internally the dataset holds the index as an F32 value
+#'     (one label element per row), which the graph casts to an integer once;
+#'     indices must be whole numbers in \code{[0, C)}, \code{C <= 2^24}.
+#'     Supports the same \code{label_smoothing} / \code{focal_gamma} /
+#'     \code{focal_alpha} options as cross entropy.}
+#'   \item{\code{ggml_opt_loss_type_custom()}}{A loss built by a user
+#'     function from ggml ops; see the \code{loss_ext} argument of
+#'     \code{\link{ggml_opt_init_for_fit}}.}
 #' }
 #'
 #' Optimizer types:
@@ -106,6 +116,18 @@ ggml_opt_loss_type_binary_cross_entropy <- function() {
   .Call("R_ggml_opt_loss_type_binary_cross_entropy")
 }
 
+#' @rdname ggml_opt_loss_type
+#' @export
+ggml_opt_loss_type_sparse_cross_entropy <- function() {
+  .Call("R_ggml_opt_loss_type_sparse_cross_entropy")
+}
+
+#' @rdname ggml_opt_loss_type
+#' @export
+ggml_opt_loss_type_custom <- function() {
+  .Call("R_ggml_opt_loss_type_custom")
+}
+
 # ============================================================================
 # Optimizer Type Constants
 # ============================================================================
@@ -143,7 +165,11 @@ ggml_opt_optimizer_type_sgd <- function() {
 #'   \item{\code{ggml_opt_dataset_weights()}}{The loss weights tensor; see
 #'     section \emph{Loss weights}.}
 #'   \item{\code{ggml_opt_dataset_shuffle()}}{Shuffles the dataset using the
-#'     RNG from the optimizer context.}
+#'     RNG of the optimizer context. That RNG is seeded from R's RNG at the
+#'     first shuffle on the context (one number is drawn), so
+#'     \code{set.seed()} reproduces and varies the order; later shuffles on
+#'     the same context continue its stream without drawing again. A context
+#'     that never shuffles consumes nothing from R's RNG.}
 #'   \item{\code{ggml_opt_dataset_get_batch()}}{Copies a batch of data and
 #'     labels to the provided tensors.}
 #'   \item{\code{ggml_opt_dataset_get_batch_head()}}{Multi-output counterpart
@@ -306,6 +332,12 @@ ggml_opt_free <- function(opt_ctx) {
 #' Reset optimizer context
 #'
 #' Resets gradients to zero, initializes loss, and optionally resets optimizer state.
+#'
+#' The shuffle RNG is not reset: once seeded (at the first
+#' \code{\link{ggml_opt_dataset_shuffle}} on the context) it continues its
+#' stream. A reused context therefore shuffles differently from a fresh one
+#' created under the same \code{set.seed()}; create a new context for an
+#' exactly repeated order.
 #'
 #' @param opt_ctx External pointer to optimizer context
 #' @param optimizer Whether to also reset optimizer state (momentum, etc.)
@@ -776,6 +808,13 @@ ggml_opt_prepare_alloc <- function(opt_ctx, ctx_compute, graph, inputs, outputs)
 #'   or a function(train, ibatch, ibatch_max, t_start_us, result)
 #' @param callback_eval Callback for evaluation: TRUE for progress bar, FALSE for none,
 #'   or a function(train, ibatch, ibatch_max, t_start_us, result)
+#' @param dropout_masks Stochastic dropout masks of the graph, as the model
+#'   builders return them (\code{graph_info$dropout_masks}), or \code{NULL}.
+#'   They are redrawn before every training batch and set to the identity for
+#'   the evaluation part.
+#' @param batch_rec Per-batch statistics recorder, or \code{NULL} (default).
+#'   Set by the \code{ggml_fit()} loops when a callback asks for batch
+#'   statistics (\code{\link{ggml_callback_cost_tracker}}); not for direct use.
 #' @return NULL invisibly
 #' @export
 #' @seealso \link{ggmlR-optimization}
@@ -790,9 +829,31 @@ ggml_opt_prepare_alloc <- function(opt_ctx, ctx_compute, graph, inputs, outputs)
 #' ggml_opt_result_free(result_eval)
 #' }
 ggml_opt_epoch <- function(opt_ctx, dataset, result_train = NULL, result_eval = NULL,
-                           idata_split, callback_train = TRUE, callback_eval = TRUE) {
+                           idata_split, callback_train = TRUE, callback_eval = TRUE,
+                           dropout_masks = NULL, batch_rec = NULL) {
   invisible(.Call("R_ggml_opt_epoch", opt_ctx, dataset, result_train, result_eval,
-                  as.numeric(idata_split), callback_train, callback_eval))
+                  as.numeric(idata_split), callback_train, callback_eval,
+                  nn_dropout_spec(dropout_masks), batch_rec))
+}
+
+# Stochastic dropout masks -> the spec the C side takes: the mask tensors, their
+# rates, and a seed drawn from R's RNG (two 31-bit halves), so set.seed()
+# reproduces the masks. NULL when there are none.
+nn_dropout_spec <- function(dropout_masks, draw_seed = TRUE) {
+  if (!length(dropout_masks)) return(NULL)
+  dropout_masks <- unname(dropout_masks)
+  list(masks = lapply(dropout_masks, function(d) d[["mask"]]),
+       rates = vapply(dropout_masks, function(d) as.numeric(d[["rate"]]), numeric(1)),
+       seed  = if (draw_seed) floor(stats::runif(2L) * 2^31) else c(0, 0))
+}
+
+# Set the masks once: train = TRUE draws fresh Bernoulli masks, FALSE the
+# identity (1 - rate, undone by the layer's 1/(1 - rate) scale) and leaves R's
+# RNG alone. For the R-side loops -- trainer, generator, functional per-batch.
+nn_dropout_fill <- function(dropout_masks, train) {
+  spec <- nn_dropout_spec(dropout_masks, draw_seed = isTRUE(train))
+  if (!is.null(spec)) .Call("R_ggml_dropout_fill", spec, isTRUE(train), PACKAGE = "ggmlR")
+  invisible(NULL)
 }
 
 # ============================================================================
@@ -819,6 +880,39 @@ ggml_opt_epoch <- function(opt_ctx, dataset, result_train = NULL, result_eval = 
 #'   optimizer step: \code{NULL}, \code{Inf} or 0 = off, otherwise a positive number.
 #' @param weight_decay Decoupled weight decay, in \code{[0, 1]}; 0 turns it off.
 #'   Applied to trainable parameters only, so frozen weights are not decayed.
+#' @param loss_ext \code{NULL} (defaults) or a list of loss extensions, every
+#'   per-head entry holding one value per output head:
+#'   \describe{
+#'     \item{\code{label_smoothing}}{numeric, \code{eps} in \code{[0, 1)}: the
+#'       target becomes \code{y * (1 - eps) + eps / C}.}
+#'     \item{\code{focal_gamma}}{numeric, \code{>= 0}: focal factor
+#'       \code{(1 - p)^gamma}, applied to every class with weight \code{q_c}
+#'       (Keras convention).}
+#'     \item{\code{focal_alpha}}{list of numeric vectors (one weight per
+#'       class, finite, \code{>= 0}) or \code{NULL}. Each class term is scaled,
+#'       but the loss is still divided by the number of rows -- not by the
+#'       summed weight of the true classes as in PyTorch's weighted mean -- so
+#'       the scale of the loss differs from PyTorch's \code{weight=}.}
+#'     \item{\code{custom_fns}}{list of functions or \code{NULL}, for
+#'       \code{ggml_opt_loss_type_custom()} heads. Called once per head at
+#'       init as \code{f(ctx, y_pred, y_true, head)} and must return a scalar
+#'       F32 tensor built with ggml ops in \code{ctx}. It must be pure: it is
+#'       never called again, all graphs derive from that one call. The batch
+#'       reduction (mean or sum) is up to the function; ggml-opt only divides
+#'       by \code{opt_period}. The tensors it sees are invalid once init
+#'       returns. It may not create constant (leaf) tensors -- the context has
+#'       no data buffer. Scalar constants go into ops as arguments:
+#'       \code{ggml_scale(ctx, x, s)} for \code{x * s},
+#'       \code{ggml_scale_bias(ctx, x, s, b)} for \code{x * s + b} (e.g. an
+#'       epsilon before a log:
+#'       \code{ggml_log(ctx, ggml_scale_bias(ctx, p, 1 - 2 * eps, eps))});
+#'       tensor-valued constants must come in through the labels. Every op
+#'       used must have a backward pass (\code{ggml_clamp}, for one, has
+#'       none).}
+#'     \item{\code{custom_max_nodes}}{tensor budget per custom head (default
+#'       256); going over it is an error at init.}
+#'   }
+#'   The three cross-entropy entries apply to cross-entropy heads only.
 #' @return List with elements `opt_ctx` and `lr_ud`
 #' @export
 #' @seealso \link{ggmlR-optimization}
@@ -827,13 +921,15 @@ ggml_opt_init_for_fit <- function(sched, loss_type, optimizer = ggml_opt_optimiz
                                    inputs = NULL, outputs = NULL,
                                    loss_mask_ne0 = NULL,
                                    weight_decay = 0,
-                                   max_grad_norm = NULL) {
+                                   max_grad_norm = NULL,
+                                   loss_ext = NULL) {
   weight_decay <- nn_check_weight_decay(weight_decay)  # before the context exists
+  loss_ext <- nn_check_loss_ext(loss_ext, as.integer(loss_type))
   res <- .Call("R_ggml_opt_init_for_fit",
         sched, as.integer(loss_type), as.integer(optimizer), as.integer(opt_period),
         ctx_compute, inputs, outputs,
         if (is.null(loss_mask_ne0)) NULL else as.numeric(loss_mask_ne0),
-        nn_check_max_grad_norm(max_grad_norm))
+        nn_check_max_grad_norm(max_grad_norm), loss_ext)
   nn_opt_apply_weight_decay(res$lr_ud, weight_decay)
   res
 }
@@ -857,6 +953,7 @@ ggml_opt_init_for_fit <- function(sched, loss_type, optimizer = ggml_opt_optimiz
 #' @param outputs List of output tensors, one per head
 #' @param weight_decay As for \code{ggml_opt_init_for_fit()}.
 #' @param max_grad_norm As for \code{ggml_opt_init_for_fit()}.
+#' @param loss_ext As for \code{ggml_opt_init_for_fit()}, one entry per head.
 #' @return List with elements `opt_ctx` and `lr_ud`
 #' @export
 #' @seealso \link{ggmlR-optimization}
@@ -865,16 +962,92 @@ ggml_opt_init_for_fit_multi <- function(sched, loss_types, loss_weights, labels_
                                         opt_period = 1L, ctx_compute = NULL,
                                         inputs = NULL, outputs = NULL,
                                         weight_decay = 0,
-                                        max_grad_norm = NULL) {
+                                        max_grad_norm = NULL,
+                                        loss_ext = NULL) {
   if (!is.list(outputs)) outputs <- list(outputs)
   weight_decay <- nn_check_weight_decay(weight_decay)
+  loss_ext <- nn_check_loss_ext(loss_ext, as.integer(loss_types))
   res <- .Call("R_ggml_opt_init_for_fit_multi",
         sched, as.integer(loss_types), as.numeric(loss_weights), as.numeric(labels_offs),
         as.integer(optimizer), as.integer(opt_period),
         ctx_compute, inputs, outputs,
-        nn_check_max_grad_norm(max_grad_norm))
+        nn_check_max_grad_norm(max_grad_norm), loss_ext)
   nn_opt_apply_weight_decay(res$lr_ud, weight_decay)
   res
+}
+
+# Validates loss_ext (see ggml_opt_init_for_fit) against the head loss types,
+# so that bad values stop here with an R message rather than at a ggml assert.
+# Returns NULL when nothing deviates from the defaults, so the C side builds
+# the unchanged graph. The number of classes is checked in C, where the
+# outputs are known.
+nn_check_loss_ext <- function(loss_ext, loss_types) {
+  if (is.null(loss_ext)) return(NULL)
+  if (!is.list(loss_ext))
+    stop("'loss_ext' must be a list or NULL", call. = FALSE)
+  known <- c("label_smoothing", "focal_gamma", "focal_alpha",
+             "custom_fns", "custom_max_nodes")
+  bad <- setdiff(names(loss_ext), known)
+  if (length(bad) || is.null(names(loss_ext)) && length(loss_ext))
+    stop("'loss_ext': unknown or unnamed entries: ",
+         paste(bad, collapse = ", "), call. = FALSE)
+  n  <- length(loss_types)
+  ce <- loss_types %in% c(ggml_opt_loss_type_cross_entropy(),
+                          ggml_opt_loss_type_sparse_cross_entropy())
+  per_head_num <- function(x, nm, ok, what) {
+    if (is.null(x)) return(NULL)
+    if (!is.numeric(x) || length(x) != n || anyNA(x) || any(!is.finite(x)) || !all(ok(x)))
+      stop(sprintf("'%s' must be %d finite number(s) %s", nm, n, what), call. = FALSE)
+    if (any(x[!ce] != 0))
+      stop(sprintf("'%s' applies to cross-entropy heads only", nm), call. = FALSE)
+    as.numeric(x)
+  }
+  out <- list(
+    label_smoothing = per_head_num(loss_ext$label_smoothing, "label_smoothing",
+                                   function(x) x >= 0 & x < 1, "in [0, 1)"),
+    focal_gamma     = per_head_num(loss_ext$focal_gamma, "focal_gamma",
+                                   function(x) x >= 0, ">= 0"))
+  a <- loss_ext$focal_alpha
+  if (!is.null(a)) {
+    if (!is.list(a) || length(a) != n)
+      stop(sprintf("'focal_alpha' must be a list with %d entr(y/ies)", n), call. = FALSE)
+    for (i in seq_len(n)) {
+      ai <- a[[i]]
+      if (is.null(ai)) next
+      if (!ce[i]) stop("'focal_alpha' applies to cross-entropy heads only", call. = FALSE)
+      if (!is.numeric(ai) || !length(ai) || any(!is.finite(ai)) || any(ai < 0))
+        stop(sprintf("'focal_alpha[[%d]]' must be finite numbers >= 0, one per class", i),
+             call. = FALSE)
+      a[[i]] <- as.numeric(ai)
+    }
+    if (!all(vapply(a, is.null, logical(1)))) out$focal_alpha <- a
+  }
+  is_custom <- loss_types == ggml_opt_loss_type_custom()
+  f <- loss_ext$custom_fns
+  if (any(is_custom) || !is.null(f)) {
+    if (!is.list(f) || length(f) != n)
+      stop(sprintf("'custom_fns' must be a list with %d entr(y/ies)", n), call. = FALSE)
+    for (i in seq_len(n)) {
+      if (is_custom[i] && !is.function(f[[i]]))
+        stop(sprintf("output head %d uses a custom loss but custom_fns[[%d]] is not a function", i, i),
+             call. = FALSE)
+      if (!is_custom[i] && !is.null(f[[i]]))
+        stop(sprintf("custom_fns[[%d]] is set but head %d does not use a custom loss", i, i),
+             call. = FALSE)
+    }
+    out$custom_fns <- f
+  }
+  m <- loss_ext$custom_max_nodes
+  if (!is.null(m)) {
+    if (!is.numeric(m) || length(m) != 1L || !is.finite(m) || m < 1)
+      stop("'custom_max_nodes' must be one positive number", call. = FALSE)
+    out$custom_max_nodes <- as.numeric(m)
+  }
+  # Drop defaults: an all-zero smoothing/gamma is the same as not passing it.
+  if (!is.null(out$label_smoothing) && all(out$label_smoothing == 0)) out$label_smoothing <- NULL
+  if (!is.null(out$focal_gamma) && all(out$focal_gamma == 0)) out$focal_gamma <- NULL
+  out <- out[!vapply(out, is.null, logical(1))]
+  if (!length(out)) NULL else out
 }
 
 # Checks a weight decay and writes it into the optimizer userdata. ggml asserts
@@ -968,6 +1141,12 @@ ggml_opt_get_lr <- function(lr_ud) {
 #' @param loss_mask_ne0 Width of the weighted-MSE weight tensor: \code{NULL} or
 #'   1 for per-datapoint weights, or the output width for a per-output mask.
 #'   Ignored by every other loss type.
+#' @param before_epoch Optional \code{function(epoch, idata_split)} called
+#'   before each epoch's training pass, after the per-epoch shuffle; used by
+#'   \code{ggml_fit(augment = )} to rewrite the training rows of the dataset.
+#' @param dropout_masks Stochastic dropout masks of the graph
+#'   (\code{graph_info$dropout_masks}), redrawn per training batch; see
+#'   \code{\link{ggml_opt_epoch}}.
 #' @param max_grad_norm Global-norm gradient clipping, as for
 #'   \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.
 #' @param weight_decay Decoupled weight decay in \code{[0, 1]}, as for
@@ -996,7 +1175,9 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
                      silent      = FALSE,
                      loss_mask_ne0 = NULL,
                      weight_decay = 0,
-                     max_grad_norm = NULL) {
+                     max_grad_norm = NULL,
+                     dropout_masks = NULL,
+                     before_epoch = NULL) {
 
   # --- compute parameters (same as R_ggml_opt_fit) ---
   ndata <- as.integer(ggml_opt_dataset_ndata(dataset))
@@ -1049,8 +1230,10 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
   # --- history ---
   hist <- vector("list", nepoch)
 
+  .ggml_cb_attach(state, opt_ctx, .ggml_dataset_state(opt_ctx, dataset))
+  batch_rec <- .ggml_cb_batch_setup(callbacks, state, sched, opt_ctx)
   .ggml_cb_train_begin(callbacks, state)
-  for (epoch in seq_len(nepoch)) {
+  for (epoch in .ggml_fit_epochs(nepoch)) {
     # Pick up a ggml_set_n_threads() issued after the scheduler was built --
     # the single C entry points sync once before their loop, an R loop has no
     # equivalent moment.
@@ -1076,11 +1259,18 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
 
     if (!silent) message(sprintf("Epoch %d/%d", epoch, nepoch))
 
+    # Per-epoch data hook (ggml_fit(augment = )): before the epoch's RNG draws
+    # for dropout, so the order of R RNG use is fixed: augment, then dropout.
+    if (!is.null(before_epoch)) before_epoch(epoch, idata_split)
+
     cb_progress <- if (silent) FALSE else TRUE
+    .ggml_cb_batch_reset(batch_rec)
     ggml_opt_epoch(opt_ctx, dataset, result_train, result_eval,
                    idata_split,
                    callback_train = cb_progress,
-                   callback_eval  = cb_progress)
+                   callback_eval  = cb_progress,
+                   dropout_masks  = dropout_masks,
+                   batch_rec      = batch_rec)
 
     # collect metrics
     train_loss_res <- ggml_opt_result_loss(result_train)
@@ -1108,14 +1298,18 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
                       if (is.na(logs$val_accuracy)) "NA" else sprintf("%.4f", logs$val_accuracy)))
     }
 
+    .ggml_cb_batch_collect(batch_rec, state)
     # on_epoch_end callbacks
     for (cb in callbacks) {
       if (is.function(cb$on_epoch_end))
         cb$on_epoch_end(epoch, logs, state)
       if (isTRUE(state$stop)) break
     }
+    .ggml_cb_after_epoch(callbacks, epoch, logs, state)
     if (isTRUE(state$stop)) break
   }
+
+  .ggml_cb_train_end(callbacks, state)
 
   # --- build history data frame ---
   filled <- Filter(Negate(is.null), hist)
@@ -1179,10 +1373,16 @@ ggml_fit_opt <- function(sched, ctx_compute, inputs, outputs, dataset,
 #'   head, `train_<head>_loss`, `train_<head>_accuracy`, `val_<head>_loss` and
 #'   `val_<head>_accuracy` -- so a scheduler or early stopping can monitor one
 #'   head rather than the total. Both phases are prefixed, so a head named
+#' @param before_epoch Optional \code{function(epoch, idata_split)} called
+#'   before each epoch's training pass, after the per-epoch shuffle; used by
+#'   \code{ggml_fit(augment = )} to rewrite the training rows of the dataset.
 #'   `val_x` cannot collide with another head's validation key. Per-head
 #'   validation keys are `NA` when `val_split` is 0, and accuracy keys are `NA`
 #'   for heads whose loss is not cross-entropy.
 #' @param silent Whether to suppress per-epoch progress output
+#' @param dropout_masks Stochastic dropout masks of the graph
+#'   (\code{graph_info$dropout_masks}), redrawn per training batch; see
+#'   \code{\link{ggml_opt_epoch}}.
 #' @param max_grad_norm Global-norm gradient clipping, as for
 #'   \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.
 #' @param weight_decay Decoupled weight decay in \code{[0, 1]}, as for
@@ -1219,7 +1419,9 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
                                callbacks   = list(),
                                silent      = FALSE,
                                weight_decay = 0,
-                               max_grad_norm = NULL) {
+                               max_grad_norm = NULL,
+                               dropout_masks = NULL,
+                               before_epoch = NULL) {
 
   if (!is.list(outputs)) outputs <- list(outputs)
   n_head <- length(outputs)
@@ -1328,8 +1530,10 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
   val_head_acc_mat  <- new_head_mat()
   epochs_run        <- 0L
 
+  .ggml_cb_attach(state, opt_ctx, .ggml_dataset_state(opt_ctx, dataset))
+  batch_rec <- .ggml_cb_batch_setup(callbacks, state, sched, opt_ctx)
   .ggml_cb_train_begin(callbacks, state)
-  for (epoch in seq_len(nepoch)) {
+  for (epoch in .ggml_fit_epochs(nepoch)) {
     # See ggml_fit_opt(): an R-side loop re-syncs the thread count itself.
     .ggml_sched_sync_threads(sched)
 
@@ -1352,11 +1556,18 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
 
     if (!silent) message(sprintf("Epoch %d/%d", epoch, nepoch))
 
+    # Per-epoch data hook (ggml_fit(augment = )): before the epoch's RNG draws
+    # for dropout, so the order of R RNG use is fixed: augment, then dropout.
+    if (!is.null(before_epoch)) before_epoch(epoch, idata_split)
+
     cb_progress <- if (silent) FALSE else TRUE
+    .ggml_cb_batch_reset(batch_rec)
     ggml_opt_epoch(opt_ctx, dataset, result_train, result_eval,
                    idata_split,
                    callback_train = cb_progress,
-                   callback_eval  = cb_progress)
+                   callback_eval  = cb_progress,
+                   dropout_masks  = dropout_masks,
+                   batch_rec      = batch_rec)
 
     train_loss_res <- ggml_opt_result_loss(result_train)
     logs$train_loss <- train_loss_res[["loss"]]
@@ -1419,13 +1630,16 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
       }
     }
 
+    .ggml_cb_batch_collect(batch_rec, state)
     for (cb in callbacks) {
       if (is.function(cb$on_epoch_end))
         cb$on_epoch_end(epoch, logs, state)
       if (isTRUE(state$stop)) break
     }
+    .ggml_cb_after_epoch(callbacks, epoch, logs, state)
     if (isTRUE(state$stop)) break
   }
+  .ggml_cb_train_end(callbacks, state)
 
   filled <- Filter(Negate(is.null), hist)
   if (length(filled) == 0) {
@@ -1446,7 +1660,10 @@ ggml_fit_opt_multi <- function(sched, ctx_compute, inputs, outputs, dataset,
   df <- do.call(rbind.data.frame, lapply(filled, function(x) as.data.frame(as.list(x))))
   # The per-head metrics are matrices, so they ride as attributes rather than
   # columns; a callback that stopped early trims them to the epochs actually run.
-  keep <- seq_len(epochs_run)
+  # A resumed fit did not run the epochs before the checkpoint: their rows are
+  # empty here, and ggml_fit(resume = ) puts the checkpoint's back.
+  off  <- .ggml_fit_resume_epoch()
+  keep <- seq.int(off + 1L, length.out = max(0L, epochs_run - off))
   attr(df, "head_loss")         <- head_loss_mat[keep, , drop = FALSE]
   attr(df, "head_accuracy")     <- head_acc_mat[keep, , drop = FALSE]
   attr(df, "val_head_loss")     <- val_head_loss_mat[keep, , drop = FALSE]

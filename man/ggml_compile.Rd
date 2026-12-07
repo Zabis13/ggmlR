@@ -15,6 +15,7 @@
   loss_weights = NULL,
   weight_decay = 0,
   predict_precision = "default",
+  train_precision = "default",
   max_grad_norm = NULL
 )
 
@@ -27,6 +28,7 @@ ggml_compile(
   loss_weights = NULL,
   weight_decay = 0,
   predict_precision = "default",
+  train_precision = "default",
   max_grad_norm = NULL
 )
 
@@ -39,6 +41,7 @@ ggml_compile(
   loss_weights = NULL,
   weight_decay = 0,
   predict_precision = "default",
+  train_precision = "default",
   max_grad_norm = NULL
 )
 }
@@ -80,6 +83,15 @@ or \code{"f32"}. Used by \code{\link{ggml_predict}}, a trainer's
 \code{$predict()} and its snapshots unless a call gives its own
 \code{matmul_precision}; training is unaffected. See the precision section
 of \code{\link{ggml_predict}}.}
+
+\item{train_precision}{Matrix-multiply precision for training, the same two
+values: \code{"f32"} marks every multiply and flash attention of the
+training graph \code{GGML_PREC_F32} for \code{ggml_fit()},
+\code{\link{ggml_fit_generator}} and \code{\link{ggml_trainer}}. Only the
+forward multiplies need it: their backward is an outer product that
+accumulates in f32 anyway. The CPU computes in f32 either way; on an fp16
+Vulkan device \code{"f32"} is slower and more accurate. Inference graphs
+follow \code{predict_precision}, not this.}
 
 \item{max_grad_norm}{Clip gradients by their global L2 norm before every
 optimizer step in \code{ggml_fit()} and a trainer: each gradient is scaled

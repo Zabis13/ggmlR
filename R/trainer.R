@@ -54,6 +54,168 @@
        w = w_ggml)
 }
 
+# ---------------------------------------------------------------------------
+# Optimizer state (checkpoint/resume). See the "Checkpoint and resume" section
+# of ggml_trainer(). The C side only moves data; every check lives here and runs
+# before the first write, so a refused state leaves the trainer untouched.
+# ---------------------------------------------------------------------------
+
+# Checks shared by get and set: the context exists with its momenta, and no
+# accumulation period is half done. At a period boundary the gradient
+# accumulators hold nothing that a resumed run needs: ggml_opt_alloc() zeroes
+# them (ggml_graph_reset(gb_grad)) before the first micro-batch of a period.
+.trainer_opt_state_check_ctx <- function(opt_ctx, what) {
+  if (!isTRUE(.Call("R_ggml_opt_state_ready", opt_ctx))) {
+    stop(what, ": the optimizer context is not ready (no optimizer graph or ",
+         "momenta allocated).", call. = FALSE)
+  }
+  opt_i <- .Call("R_ggml_opt_get_opt_i", opt_ctx)
+  if (opt_i != 0L) {
+    stop(what, ": inside a gradient-accumulation period (", opt_i, " of its ",
+         "micro-batches done); call it on a period boundary.", call. = FALSE)
+  }
+  invisible(NULL)
+}
+
+# Parameter names must be present and unique, or matching by name is ambiguous.
+.trainer_opt_state_check_names <- function(nm, where) {
+  if (anyNA(nm) || any(!nzchar(nm))) {
+    stop(where, " has parameters without a name; optimizer state is matched ",
+         "by name.", call. = FALSE)
+  }
+  dup <- unique(nm[duplicated(nm)])
+  if (length(dup)) {
+    stop(where, " has duplicated parameter names: ",
+         paste(dup, collapse = ", "), ".", call. = FALSE)
+  }
+  invisible(NULL)
+}
+
+.trainer_opt_state_get <- function(opt_ctx, lr_ud, is_sgd) {
+  .trainer_opt_state_check_ctx(opt_ctx, "$opt_state()")
+  pars <- .Call("R_ggml_opt_get_params", lr_ud)
+  info <- .Call("R_ggml_opt_momenta_info", opt_ctx)
+  .trainer_opt_state_check_names(info$name, "This trainer")
+
+  params <- vector("list", length(info$slot))
+  names(params) <- info$name
+  for (k in seq_along(info$slot)) {
+    mv <- .Call("R_ggml_opt_get_momenta", opt_ctx, info$slot[k])
+    params[[k]] <- list(type = info$type[k], ne = info$ne[k, ],
+                        m = mv[["m"]], v = mv[["v"]])
+  }
+
+  structure(list(
+    version   = 1L,
+    optimizer = if (is_sgd) "sgd" else "adamw",
+    iter      = .Call("R_ggml_opt_get_iter", opt_ctx),
+    lr        = unname(if (is_sgd) pars[["sgd_alpha"]] else pars[["adamw_alpha"]]),
+    hyper     = if (is_sgd) pars["sgd_wd"]
+                else pars[c("adamw_beta1", "adamw_beta2", "adamw_eps", "adamw_wd")],
+    params    = params
+  ), class = "ggml_opt_state")
+}
+
+.trainer_opt_state_set <- function(opt_ctx, lr_ud, state, is_sgd) {
+  what <- "$set_opt_state()"
+  if (!inherits(state, "ggml_opt_state") || !identical(state[["version"]], 1L)) {
+    stop(what, ": 'state' must come from $opt_state() (class ggml_opt_state, ",
+         "version 1).", call. = FALSE)
+  }
+  .trainer_opt_state_check_ctx(opt_ctx, what)
+
+  optimizer <- if (is_sgd) "sgd" else "adamw"
+  if (!identical(state[["optimizer"]], optimizer)) {
+    stop(what, ": the state is for optimizer '", state[["optimizer"]],
+         "', this trainer uses '", optimizer, "'.", call. = FALSE)
+  }
+
+  iter <- state[["iter"]]
+  if (!is.numeric(iter) || length(iter) != 1L || !is.finite(iter) ||
+      iter < 1 || iter != round(iter)) {
+    stop(what, ": 'iter' must be a whole number >= 1.", call. = FALSE)
+  }
+  lr <- state[["lr"]]
+  if (!is.numeric(lr) || length(lr) != 1L || !is.finite(lr) || lr <= 0) {
+    stop(what, ": 'lr' must be a positive number.", call. = FALSE)
+  }
+
+  # Fixed hyperparameters: a mismatch is a different setup, not a resume.
+  pars <- .Call("R_ggml_opt_get_params", lr_ud)
+  hyper <- state[["hyper"]]
+  cur <- pars[names(hyper)]
+  if (is.null(names(hyper)) || anyNA(names(cur)) ||
+      !identical(sort(names(hyper)),
+                 sort(if (is_sgd) "sgd_wd"
+                      else c("adamw_beta1", "adamw_beta2", "adamw_eps", "adamw_wd")))) {
+    stop(what, ": the state's hyperparameters are malformed.", call. = FALSE)
+  }
+  bad <- names(hyper)[unname(hyper) != unname(cur)]
+  if (length(bad)) {
+    stop(what, ": optimizer hyperparameters differ from this trainer's (",
+         paste(sprintf("%s: state %g, trainer %g", bad, hyper[bad], cur[bad]),
+               collapse = "; "),
+         "). They are fixed by ggml_compile()/ggml_trainer().", call. = FALSE)
+  }
+
+  # Parameters: the same set by name, then type, shape and length per name.
+  info <- .Call("R_ggml_opt_momenta_info", opt_ctx)
+  .trainer_opt_state_check_names(info$name, "This trainer")
+  sp <- state[["params"]]
+  if (!is.list(sp) || (length(sp) && is.null(names(sp)))) {
+    stop(what, ": the state's parameter list is malformed.", call. = FALSE)
+  }
+  .trainer_opt_state_check_names(names(sp), "The state")
+  missing <- setdiff(info$name, names(sp))
+  extra   <- setdiff(names(sp), info$name)
+  if (length(missing) || length(extra)) {
+    stop(what, ": parameter names differ; no partial load.",
+         if (length(missing)) paste0(" Missing in the state: ",
+                                     paste(missing, collapse = ", "), "."),
+         if (length(extra))   paste0(" Not in this trainer: ",
+                                     paste(extra, collapse = ", "), "."),
+         call. = FALSE)
+  }
+  for (k in seq_along(info$slot)) {
+    nm <- info$name[k]
+    p  <- sp[[nm]]
+    ne <- info$ne[k, ]
+    n  <- prod(ne)
+    if (!identical(p[["type"]], info$type[k])) {
+      stop(what, ": parameter '", nm, "' has type ", format(p[["type"]]),
+           " in the state, ", info$type[k], " in this trainer.", call. = FALSE)
+    }
+    if (!is.numeric(p[["ne"]]) || length(p[["ne"]]) != length(ne) ||
+        any(p[["ne"]] != ne)) {
+      stop(what, ": parameter '", nm, "' has shape [",
+           paste(p[["ne"]], collapse = ", "), "] in the state, [",
+           paste(ne, collapse = ", "), "] in this trainer.", call. = FALSE)
+    }
+    if (!is.double(p[["m"]]) || !is.double(p[["v"]]) ||
+        length(p[["m"]]) != n || length(p[["v"]]) != n) {
+      stop(what, ": parameter '", nm, "': moments must be double vectors of ",
+           n, " elements.", call. = FALSE)
+    }
+  }
+
+  # All checks passed: write.
+  for (k in seq_along(info$slot)) {
+    p <- sp[[info$name[k]]]
+    .Call("R_ggml_opt_set_momenta", opt_ctx, info$slot[k], p[["m"]], p[["v"]])
+  }
+  .Call("R_ggml_opt_set_iter", opt_ctx, as.double(iter))
+  if (is_sgd) ggml_opt_set_lr(lr_ud, sgd_lr = lr) else ggml_opt_set_lr(lr_ud, adamw_lr = lr)
+  invisible(NULL)
+}
+
+#' @export
+print.ggml_opt_state <- function(x, ...) {
+  n <- sum(vapply(x$params, function(p) length(p$m), numeric(1)))
+  cat(sprintf("ggml_opt_state | %s | iter=%.0f | lr=%g | %d params (%.0f values)\n",
+              x$optimizer, x$iter, x$lr, length(x$params), n))
+  invisible(x)
+}
+
 #' A Training Context You Step Yourself
 #'
 #' Builds the graph and optimizer context for a compiled model and hands them
@@ -116,8 +278,9 @@
 #' @section Models:
 #' Sequential models and functional models (\code{\link{ggml_model}}) with
 #' \strong{one input and one output} are supported. Functional models with
-#' several inputs or outputs are refused. For a functional model with dropout
-#' the dropout masks are redrawn before every \code{$step()}.
+#' several inputs or outputs are refused. Stochastic dropout masks (sequential
+#' and functional) are redrawn before every \code{$step()}; \code{$eval()} runs
+#' with dropout off.
 #'
 #' @section Predicting during training:
 #' \code{$predict(x, batch_size)} returns predictions from the current weights,
@@ -164,6 +327,40 @@
 #' this and can crash the session on the next step -- take the model from
 #' \code{$model()} instead.
 #'
+#' @section Checkpoint and resume:
+#' \code{$opt_state()} returns the optimizer state as a plain R list of class
+#' \code{ggml_opt_state}: the step counter that drives Adam's bias correction
+#' (\code{iter}, a double, so long runs do not overflow), the learning rate, the
+#' optimizer's fixed hyperparameters and, for Adam, the first and second moments
+#' of every parameter by name. Weights are not part of it -- they come from
+#' \code{$model()}. The state holds no pointers, so \code{saveRDS()} stores it
+#' as is; the model goes through \code{\link{ggml_save_model}}. A checkpoint is
+#' therefore
+#' \preformatted{
+#' ggml_save_model(tr$model(), "ck_model.rds")
+#' saveRDS(tr$opt_state(), "ck_opt.rds")
+#'
+#' tr <- ggml_trainer(ggml_load_model("ck_model.rds"), batch_size = 32L)
+#' tr$set_opt_state(readRDS("ck_opt.rds"))
+#' }
+#' after which the run continues exactly as if it had not been interrupted. For
+#' Adam the moments double the checkpoint's size relative to the weights.
+#'
+#' \code{$set_opt_state(state)} is all or nothing: every check runs before
+#' anything is written. It is refused when the parameter names of the state and
+#' of the trainer differ in any way (renamed, missing or extra), when a
+#' parameter's type, shape or element count differs, when names are empty or
+#' duplicated, when the optimizer differs, or when Adam's \code{beta1},
+#' \code{beta2}, \code{eps} or the weight decay differ (those are fixed by
+#' \code{\link{ggml_compile}} and \code{ggml_trainer()}, so a mismatch means a
+#' different setup, not a resumed one). The learning rate is taken from the
+#' state: it overrides \code{$set_lr()} until the next \code{$set_lr()}.
+#'
+#' With gradient accumulation (\code{nbatch_logical}) both methods work only on
+#' a period boundary, where no partial gradient is pending; mid-period they stop
+#' with an error. \code{max_grad_norm}, the period length and the RNG behind
+#' dropout masks are not part of the state.
+#'
 #' @param model A compiled \code{ggml_sequential_model}, or a compiled
 #'   functional model with one input and one output
 #' @param batch_size Samples per step. The graph is built for exactly this many;
@@ -181,7 +378,8 @@
 #'   \code{$eval(x, y, sample_weight = NULL)},
 #'   \code{$predict(x, batch_size = NULL, matmul_precision = NULL)}, \code{$snapshot()},
 #'   \code{$update_target(target, tau = 1)}, \code{$model()},
-#'   \code{$calibrate_bn(x)}, \code{$set_lr(lr)}, \code{$n_steps()}, \code{$free()}.
+#'   \code{$calibrate_bn(x)}, \code{$set_lr(lr)}, \code{$opt_state()},
+#'   \code{$set_opt_state(state)}, \code{$n_steps()}, \code{$free()}.
 #' @section Batch norm:
 #'   A step normalizes each batch by its own statistics and then updates the
 #'   running ones a \code{batch_norm} (sequential or functional) predicts with:
@@ -364,13 +562,9 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
       st$threads_ok <- TRUE
     }
 
-    # Fresh dropout masks per training step, as ggml_fit() draws them per epoch.
-    if (backward) {
-      for (dm in st$graph$dropout_masks) {
-        ggml_backend_tensor_set_data(
-          dm$mask, as.numeric(runif(dm$ne) < 1.0 - dm$rate))
-      }
-    }
+    # Fresh dropout masks per training step; $eval() runs on the same training
+    # graph, so it gets the identity masks instead of the last step's.
+    nn_dropout_fill(st$graph$dropout_masks, train = backward)
 
     # A model handed out by $model() may have run a predict on the shared
     # scheduler, leaving it laid out for that graph while opt_ctx still believes
@@ -481,6 +675,19 @@ ggml_trainer <- function(model, batch_size = 32L, nbatch_logical = NULL,
       } else {
         ggml_opt_set_lr(st$lr_ud, adamw_lr = lr)
       }
+      invisible(NULL)
+    },
+
+    opt_state = function() {
+      check_alive()
+      .trainer_opt_state_get(st$opt_ctx, st$lr_ud,
+                             is_sgd = identical(optimizer_type, ggml_opt_optimizer_type_sgd()))
+    },
+
+    set_opt_state = function(state) {
+      check_alive()
+      .trainer_opt_state_set(st$opt_ctx, st$lr_ud, state,
+                             is_sgd = identical(optimizer_type, ggml_opt_optimizer_type_sgd()))
       invisible(NULL)
     },
 

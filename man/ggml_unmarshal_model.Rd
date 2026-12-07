@@ -9,20 +9,25 @@ ggml_unmarshal_model(x, backend = NULL)
 \arguments{
 \item{x}{A \code{"ggmlR_marshaled"} container.}
 
-\item{backend}{Backend selection passed through to
-\code{\link{ggml_load_model}}. Default \code{NULL}: a model trained
-on the CPU loads on the CPU; one trained on the GPU loads with
-\code{"auto"} (GPU if available, else CPU).}
+\item{backend}{Backend selection for the restored model. Default
+\code{NULL}: a model trained on the CPU loads on the CPU; one trained on
+the GPU loads with \code{"auto"} (GPU if available, else CPU).}
 }
 \value{
 A compiled ggmlR model object (sequential or functional).
 }
 \description{
 Reconstructs a ggmlR model previously produced by
-\code{\link{ggml_marshal_model}}. Validates the container's format tag,
-schema version, and (if \pkg{digest} is installed) the SHA-256 checksum of
-the payload before deserializing.
+\code{\link{ggml_marshal_model}}. Validates the container's format tag and
+version; the payload's own envelope (version 2) is checked for length and
+CRC-32 before it is decoded. Version 1 containers (an RDS payload with an
+optional SHA-256) are still read.
+}
+\details{
+The payload is read in trusted mode: it may hold R functions (custom
+layers), which run on load. Unmarshal only containers your own processes
+produced.
 }
 \seealso{
-\code{\link{ggml_marshal_model}}, \code{\link{ggml_load_model}}
+\code{\link{ggml_marshal_model}}, \code{\link{ggml_unserialize_model}}
 }

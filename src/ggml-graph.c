@@ -768,10 +768,9 @@ static void ggml_compute_backward(
             // once per input. src[6] is `ids`, which is integer and has no
             // gradient.
             //
-            // The backward knows a single state slot only; the K > 1 snapshots
-            // (ggml_ssm_scan_ext) serve inference rollback, not training.
-            GGML_ASSERT(ggml_get_op_params_i32(tensor, 0) == 1 &&
-                        "ggml_ssm_scan backward needs K == 1 (no gradient through state snapshots)");
+            // K > 1 (ggml_ssm_scan_ext): `grad` covers every snapshot slot,
+            // and ggml_ssm_scan_back reads K from its size, adding slot k's
+            // gradient to the carry at token nt-1-k.
             const struct ggml_tensor * s   = tensor->src[0];
             const struct ggml_tensor * xx  = tensor->src[1];
             const struct ggml_tensor * dtt = tensor->src[2];
@@ -1080,6 +1079,20 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_cross_entropy_loss_back(ctx, grad, src0, src1));
             }
             GGML_ASSERT(!src1_needs_grads && "backward pass for labels not implemented");
+        } break;
+        case GGML_OP_CROSS_ENTROPY_LOSS_EXT: {
+            // DIVERGENCE (ggmlR-only op). eps/gamma come from the forward
+            // node's op_params; memcpy, not a float* cast (strict aliasing).
+            float params[2];
+            memcpy(params, tensor->op_params, sizeof(params));
+            if (src0_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_cross_entropy_loss_ext_back(ctx, src0, src1, src2, grad, params[0], params[1]));
+            }
+            // Neither labels (I32 or F32) nor alpha have a gradient: fail
+            // loudly instead of leaving it silently at zero.
+            GGML_ASSERT(!src1_needs_grads && "cross_entropy_loss_ext: no gradient for the labels");
+            GGML_ASSERT(!src2_needs_grads && "cross_entropy_loss_ext: no gradient for alpha");
         } break;
         case GGML_OP_GLU: {
             switch (ggml_get_glu_op(tensor)) {

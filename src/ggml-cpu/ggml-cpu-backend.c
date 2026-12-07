@@ -2220,6 +2220,16 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_cross_entropy_loss_back(params, tensor);
             }
             break;
+        case GGML_OP_CROSS_ENTROPY_LOSS_EXT:
+            {
+                ggml_compute_forward_cross_entropy_loss_ext(params, tensor);
+            }
+            break;
+        case GGML_OP_CROSS_ENTROPY_LOSS_EXT_BACK:
+            {
+                ggml_compute_forward_cross_entropy_loss_ext_back(params, tensor);
+            }
+            break;
         case GGML_OP_OPT_STEP_ADAMW:
             {
                 ggml_compute_forward_opt_step_adamw(params, tensor);
@@ -2594,6 +2604,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+        case GGML_OP_CROSS_ENTROPY_LOSS_EXT:
+        case GGML_OP_CROSS_ENTROPY_LOSS_EXT_BACK:
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             {
@@ -3151,6 +3163,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
 
                 case GGML_OP_CROSS_ENTROPY_LOSS:
+                case GGML_OP_CROSS_ENTROPY_LOSS_EXT:
                     {
                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);
                     } break;

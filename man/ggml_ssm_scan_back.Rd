@@ -23,7 +23,8 @@ ggml_ssm_scan_back(ctx, s, x, dt, A, B, C, ids, grad)
 
 \item{ids}{Sequence-to-state mapping, as passed to the forward scan}
 
-\item{grad}{Gradient w.r.t. the packed forward result}
+\item{grad}{Gradient w.r.t. the packed forward result: outputs, then all
+\code{K} snapshot slots (\code{K} is read from its length)}
 }
 \value{
 A flat tensor holding the six gradients, concatenated

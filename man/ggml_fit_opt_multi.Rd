@@ -23,7 +23,9 @@ ggml_fit_opt_multi(
   callbacks = list(),
   silent = FALSE,
   weight_decay = 0,
-  max_grad_norm = NULL
+  max_grad_norm = NULL,
+  dropout_masks = NULL,
+  before_epoch = NULL
 )
 }
 \arguments{
@@ -76,10 +78,7 @@ epoch), `on_epoch_begin(epoch, logs, state)` and/or
 `val_accuracy` -- several heads have no aggregate accuracy) and, for each
 head, `train_<head>_loss`, `train_<head>_accuracy`, `val_<head>_loss` and
 `val_<head>_accuracy` -- so a scheduler or early stopping can monitor one
-head rather than the total. Both phases are prefixed, so a head named
-`val_x` cannot collide with another head's validation key. Per-head
-validation keys are `NA` when `val_split` is 0, and accuracy keys are `NA`
-for heads whose loss is not cross-entropy.}
+head rather than the total. Both phases are prefixed, so a head named}
 
 \item{silent}{Whether to suppress per-epoch progress output}
 
@@ -88,6 +87,17 @@ for heads whose loss is not cross-entropy.}
 
 \item{max_grad_norm}{Global-norm gradient clipping, as for
 \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.}
+
+\item{dropout_masks}{Stochastic dropout masks of the graph
+(\code{graph_info$dropout_masks}), redrawn per training batch; see
+\code{\link{ggml_opt_epoch}}.}
+
+\item{before_epoch}{Optional \code{function(epoch, idata_split)} called
+before each epoch's training pass, after the per-epoch shuffle; used by
+\code{ggml_fit(augment = )} to rewrite the training rows of the dataset.
+`val_x` cannot collide with another head's validation key. Per-head
+validation keys are `NA` when `val_split` is 0, and accuracy keys are `NA`
+for heads whose loss is not cross-entropy.}
 }
 \value{
 Data frame with columns epoch, train_loss, train_accuracy, val_loss,

@@ -22,7 +22,9 @@ with) to \code{largest} over \code{step_size} epochs, falls back over the next
 }
 \seealso{
 Other callbacks: 
+\code{\link{ggml_callback_cost_tracker}()},
 \code{\link{ggml_callback_early_stopping}()},
+\code{\link{ggml_callback_model_checkpoint}()},
 \code{\link{ggml_schedule_cosine_decay}()},
 \code{\link{ggml_schedule_decay_expo}()},
 \code{\link{ggml_schedule_decay_time}()},

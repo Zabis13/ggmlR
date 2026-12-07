@@ -321,7 +321,7 @@ preds <- ggml_predict(model, x_new)
 | Permute | `ggml_layer_permute(dims)` — reorder a sample's axes, `aperm()` order |
 | Reshape | `ggml_layer_reshape(shape)` — one axis may be `-1` |
 | SequencePooling | `ggml_layer_sequence_pooling(mode)` — `c(seq, d_model)` to `d_model` |
-| Dropout | `ggml_layer_dropout(rate)` |
+| Dropout | `ggml_layer_dropout(rate)`; with `stochastic = TRUE` a fresh Bernoulli mask every training batch (`ggml_fit()`, generators, `ggml_trainer()$step()`), reproducible with `set.seed()`; validation and `$eval()` run with dropout off |
 | Embedding | `ggml_layer_embedding(vocab_size, dim, input_shape = seq_len)` — first layer only; input is a matrix of token indices |
 | PositionalEmbedding | `ggml_layer_positional_embedding()` |
 | LSTM | `ggml_layer_lstm(units, return_sequences)` |
@@ -347,6 +347,21 @@ For a loop driven through the ggml-opt layer directly, the same losses are
 `ggml_opt_loss_type_mse()`, `ggml_opt_loss_type_mae()`,
 `ggml_opt_loss_type_huber()`, `ggml_opt_loss_type_binary_cross_entropy()` and
 `ggml_opt_loss_type_cross_entropy()`.
+
+**Sparse labels, label smoothing, focal loss, custom losses (low level).** At
+the ggml-opt level, `ggml_opt_init_for_fit(loss_ext = )` adds per head
+`label_smoothing`, a focal exponent `focal_gamma` and per-class weights
+`focal_alpha` to cross-entropy; `ggml_opt_loss_type_sparse_cross_entropy()`
+takes one 0-based class index per row instead of a one-hot row; and
+`ggml_opt_loss_type_custom()` builds the loss from your own function of ggml
+ops, `f(ctx, y_pred, y_true, head)`, called once when the graph is built. The
+underlying op is `ggml_cross_entropy_loss_ext()`, numerically stable for any
+logits (log-softmax, never `log(softmax)`). The focal factor follows Keras
+(applied to every class with its target weight); `focal_alpha` scales the class
+terms but the loss is still divided by the number of rows, unlike PyTorch's
+weighted mean. On Vulkan the new op currently runs through the CPU fallback;
+plain cross-entropy and smoothing alone keep the existing GPU kernels. The
+`ggml_compile(loss = )` names for these come in a later release.
 
 `ggml_fit(sample_weight = )` takes a vector of one weight per sample, or — for
 `"mse"` — an `nrow(x)` by `ncol(y)` matrix acting as a per-output mask. A mask
@@ -409,14 +424,80 @@ model <- ggml_fit(model, generator = augmenting,
 
 Batches are in ordinary R layout, same as `x`/`y`, and must contain exactly
 `batch_size` samples — a short batch is an error rather than being padded.
-`initial_epoch` shifts the epoch numbering seen by callbacks and LR schedules
-(as in Keras); it does not restore optimizer state, so Adam starts with zeroed
-moments. The arguments that need a whole dataset to be meaningful —
-`validation_split`, `validation_data`, `class_weight`, `sample_weight` — are
-rejected with a generator rather than silently ignored.
+`initial_epoch` only shifts the epoch numbering seen by callbacks and LR
+schedules (as in Keras); to continue a run with its optimizer state, use a
+checkpoint and `resume` (below). The arguments that need a whole dataset to be
+meaningful — `validation_split`, `validation_data`, `class_weight`,
+`sample_weight` — are rejected with a generator rather than silently ignored.
+
+Functional models train from a generator too (`ggml_fit_generator()` or
+`ggml_fit(generator = )`), including several inputs and outputs: the generator
+returns `list(inputs = list(x1, x2), labels = list(y1, y2))`, labels matched to
+the outputs by name or by position.
 
 For a training loop you drive yourself (RL, or anything where "epoch" is not a
 pass over a dataset), `ggml_fit_opt_gen()` is the same loop one level down.
+
+### Data augmentation
+
+For image models (`input_shape = c(H, W, C)`), `augment` takes a function of an
+`[N, H, W, C]` array. Before every epoch it is applied to the original training
+rows — never to the validation part — so each image gets a fresh transform once
+per epoch. Random numbers come from R's RNG, so `set.seed()` reproduces a run.
+
+```r
+aug <- ggml_augmenter(
+  function(x) ggml_augment_flip(x, horizontal = TRUE, p = 0.5),
+  function(x) ggml_augment_crop(x, padding = 4L),     # pad + random crop
+  function(x) ggml_augment_rotate(x, k = 0:3)         # multiples of 90°
+)
+model <- ggml_fit(model, x_train, y_train, epochs = 20L, batch_size = 64L,
+                  validation_split = 0.1, augment = aug)
+```
+
+The same functions work inside a generator.
+
+### Checkpoints and resuming
+
+`ggml_callback_model_checkpoint()` saves the model during training — every
+`every_n_epochs`, or only when the monitored metric improves — together with the
+optimizer state. `ggml_fit(resume = )` continues an interrupted run from such a
+checkpoint:
+
+```r
+cbs <- list(
+  ggml_callback_model_checkpoint("ckpt/model_{epoch}.rds", keep = 3L),
+  ggml_callback_early_stopping(patience = 5, restore_best_weights = TRUE)
+)
+model <- ggml_fit(model, x, y, epochs = 50L, batch_size = 32L,
+                  validation_split = 0.1, callbacks = cbs)
+
+# after an interruption: a freshly compiled model, same data and callbacks
+model <- ggml_fit(model, x, y, epochs = 50L, batch_size = 32L,
+                  validation_split = 0.1, callbacks = cbs,
+                  resume = "ckpt/model_17.rds")
+```
+
+`epochs` stays the total. Restored: weights, Adam moments, step counter and
+learning rate, the history, callback states (early stopping's best value and
+patience, LR schedules), R's RNG and the data order — so with in-memory data a
+resumed run on the CPU matches an uninterrupted one bit for bit (on a GPU, to
+floating-point reproducibility). A generator's own position is not restored.
+`restore_best_weights = TRUE` puts back the weights of the best epoch when early
+stopping ends the run.
+
+### Training precision and cost
+
+`ggml_compile(train_precision = "f32")` marks every matrix multiply and flash
+attention of the training graph `GGML_PREC_F32`: on an fp16 Vulkan device that
+is slower and more accurate; the CPU computes in f32 either way.
+
+`ggml_callback_cost_tracker()` records, per epoch, the wall time, the time per
+training and validation batch, the peak device and process memory and the number
+of trainable parameters, and prints a summary at the end.
+
+Dataset shuffling follows R's RNG, so `set.seed()` before `ggml_fit()`
+reproduces the order of the batches.
 
 ### Your own training loop
 
@@ -492,6 +573,19 @@ weights, `tau * theta + (1 - tau) * theta_target`: `tau = 1` is the hard copy,
 a small `tau` the Polyak average. Batch-norm running statistics are copied whole,
 never averaged, and a target with different weights is refused. Release a
 snapshot with `ggml_snapshot_free()`.
+
+**Checkpoint and resume.** `$opt_state()` returns the optimizer state (step
+counter, learning rate, Adam moments by parameter name) as a plain R list that
+`saveRDS()` stores as is; `$set_opt_state()` puts it back into a new trainer of
+the same model, so a long loop can stop and continue with the moments intact:
+
+```r
+ggml_save_model(tr$model(), "ck_model.rds")
+saveRDS(tr$opt_state(), "ck_opt.rds")
+# later
+tr <- ggml_trainer(ggml_load_model("ck_model.rds"), batch_size = 32L)
+tr$set_opt_state(readRDS("ck_opt.rds"))
+```
 
 ## Functional API
 
@@ -569,6 +663,7 @@ m     <- ggml_model(inputs = inp, outputs = list(hidden, out))
 preds <- ggml_predict(m, x)
 # preds[[1]] — hidden activations  [n × 64]
 # preds[[2]] — class probabilities [n × 10]
+# (a named list: the names are the output layers' names)
 ```
 
 #### Training several heads at once
@@ -877,6 +972,17 @@ result <- dp_train(
 
 result$loss_history   # numeric vector, one value per iteration
 result$model          # trained replica 0
+```
+
+`optimizer =` takes a factory `function(params)`; to schedule the learning rate
+it returns the optimizer together with a scheduler, stepped once per iteration:
+
+```r
+result <- dp_train(..., optimizer = function(p) {
+  o <- optimizer_adam(p, lr = 1e-3)
+  list(optimizer = o, scheduler = lr_scheduler_cosine(o, T_max = 100L))
+})
+result$scheduler
 ```
 
 ### Multi-GPU: tensor & pipeline parallelism
@@ -1577,7 +1683,7 @@ pred$score(msr("classif.logloss"))
 
 - **Both ggmlR APIs** — `model_fn` can return a `ggml_sequential_model` or `ggml_functional_model`. The default builder is `ggml_default_mlp()`, an exported MLP builder you can also use directly.
 - **Vulkan GPU** — set `backend = "gpu"` (or leave `"auto"`) and the learner trains and predicts on GPU.
-- **Parallel tuning** — the learners declare `properties = "marshal"` and implement in-memory marshalling (SHA-256-checksummed container), so trained models can be shipped to `future` / `callr` workers without file-system round-trips.
+- **Parallel tuning** — the learners declare `properties = "marshal"` and implement in-memory marshalling (a versioned container with a CRC-32 check, built on `ggml_serialize_model()`; models with custom layers are carried too), so trained models can be shipped to `future` / `callr` workers without file-system round-trips.
 - **Weighted training** — `classif.ggml` and `regr.ggml` honour `task$weights_learner`, mapping them to `sample_weight` in `ggml_fit()`.
 - **Callbacks for tuning** — pass `ggml_callback_early_stopping()` etc. via the `callbacks` parameter to drive early stopping inside `mlr3` tuning runs.
 - **Custom architectures** — set `learner$model_fn <- function(task, n_features, n_out, pars) { ... }` to build any ggmlR network you like; the learner handles task → matrix conversion, compilation, training, and prediction.
@@ -2152,8 +2258,10 @@ trains end to end. `ggml_ssm_conv()` and `ggml_ssm_scan()` also have backward
 Vulkan shaders, so a state-space block trains entirely on the GPU (`d_state`
 128 or 256, Mamba-2 shapes; other shapes compute the backward on the CPU). The
 RWKV and GLA backward kernels run on Vulkan for head size 64 and on the CPU
-otherwise; so does the `ggml_gated_linear_attn()` forward. `ggml_ssm_scan()`
-trains with `K = 1`; its `K > 1` state snapshots are for inference rollback.
+otherwise; so does the `ggml_gated_linear_attn()` forward. With `K > 1` state
+snapshots, `ggml_ssm_scan()` also passes gradients through the snapshots (slot
+`k`, the state `k` tokens before the end, feeds the backward carry at that
+token), on the CPU and on Vulkan; slots older than the sequence get no gradient.
 
 The same holds for flash attention: upstream's `ggml_flash_attn_back()` is a
 stub that aborts, so `ggml_flash_attn_ext()` was inference-only. ggmlR
@@ -2240,7 +2348,18 @@ model <- ggml_load_model("my_model.rds")
 
 # In memory: trained weights into another model of the same architecture
 model_b <- ggml_copy_weights(model, model_b)
+
+# To a raw vector and back -- for a database, a pins board, a network message
+raw   <- ggml_serialize_model(model)
+model <- ggml_unserialize_model(raw, backend = "auto")
 ```
+
+**Security.** `ggml_load_model()` reads the file with `readRDS()`, which can run
+code stored in it (a file may carry R functions, e.g. custom layers): load only
+files you trust. For model bytes from elsewhere — an upload, a shared pin — use
+`ggml_unserialize_model()`, whose default mode never runs code. Models with
+custom layers need `ggml_serialize_model(allow_code = TRUE)` and
+`ggml_unserialize_model(trusted = TRUE)`.
 
 **File format.** `ggml_save_model()` writes format 4. Format 3 added to format 2 a
 functional model's `ggml_freeze_weights()` marks, the compiled `weight_decay`
@@ -2283,9 +2402,13 @@ tr$free()
 ggml_save_model(model, "my_model_ft.rds")
 ```
 
-- Only the weights are saved, not the optimizer state. The Adam moments start
-  from zero, so the first steps after loading are Adam's first steps. A lower
-  rate or a short warm-up keeps them from knocking the weights about.
+- `ggml_save_model()` saves the weights, not the optimizer state. The Adam
+  moments start from zero, so the first steps after loading are Adam's first
+  steps. A lower rate or a short warm-up keeps them from knocking the weights
+  about. To continue with the optimizer state, write checkpoints with
+  `ggml_callback_model_checkpoint()` and pass one to `ggml_fit(resume = )`
+  (see [Checkpoints and resuming](#checkpoints-and-resuming)), or use a
+  trainer's `$opt_state()`.
 - The architecture comes from the file, along with the optimizer, loss and
   metrics given to `ggml_compile()`. Inputs and outputs must keep the shapes
   the model was saved with.
@@ -2456,6 +2579,43 @@ stay f32, with a warning of class `ggmlr_quant_fallback`. A quantized model
 refuses `ggml_fit()` until set back to f32; `ggml_save_model()` keeps the
 choice. The gain shows on wide layers: on the CPU q8_0 predicted about 2×
 faster for 256–1024-wide MLPs, nothing for 64-wide ones.
+
+`ggml_quantize_auto()` picks the type for you: the smallest of
+`q4_0` / `q8_0` / `f16` whose metric on held-out data stays within an absolute
+`tolerance` of the f32 model.
+
+```r
+res <- ggml_quantize_auto(model, x_val, y_val, tolerance = 0.005,
+                          metric = "accuracy")
+res$type     # chosen type ("f32" if none passes)
+res$table    # per type: size, metric
+q <- res$model
+```
+
+## Deployment
+
+**plumber.** `ggml_plumber_api()` builds a plumber router around a model, loaded
+once, with limits on rows and request size:
+
+```r
+api <- ggml_plumber_api(model, max_rows = 10000L)
+plumber::pr_run(api, host = "127.0.0.1", port = 8000)
+# POST {"x": [[1, 2, 3, 4]]} to http://127.0.0.1:8000/predict
+```
+
+**vetiver / pins.** `ggml_vetiver_model()` wraps a model for vetiver (with
+`bundle` support), so it can be versioned on a pins board and served with
+vetiver's API:
+
+```r
+v <- ggml_vetiver_model(model, "iris_mlp",
+                        class_levels   = levels(iris$Species),
+                        prototype_data = iris[0, 1:4])
+board <- pins::board_temp()
+vetiver::vetiver_pin_write(board, v)
+```
+
+`plumber`, `vetiver`, `bundle` and `pins` are in `Suggests`.
 
 ## Upstream ggml version
 

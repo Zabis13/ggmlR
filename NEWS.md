@@ -1,3 +1,12 @@
+# ggmlR 0.9.3
+
+* `ggml_callback_model_checkpoint()` saves the model during training, every N epochs or only the best one; `ggml_fit(resume = )` continues an interrupted run from such a checkpoint (weights, Adam state, history, callback states, RNG and data order — bit-identical to an uninterrupted run on the CPU). `ggml_callback_early_stopping(restore_best_weights = TRUE)` puts back the best epoch's weights.
+* `ggml_serialize_model()` / `ggml_unserialize_model()` turn a model into a raw vector and back; by default reading never runs code, so model bytes from an upload or a shared pin are safe to load.
+* `ggml_layer_dropout(stochastic = TRUE)` draws a fresh mask for every training batch (`ggml_fit()`, generators, `ggml_trainer()$step()`), reproducible with `set.seed()`; validation and `$eval()` run with dropout off. Sequential models previously got no mask.
+* `ggml_trainer()` saves and restores the optimizer state (`$opt_state()`, `$set_opt_state()`); `dp_train()` takes an LR scheduler from its optimizer factory.
+* `ggml_compile(train_precision = "f32")` runs the training graph's matrix multiplies and flash attention in f32 precision — more accurate on fp16 Vulkan devices.
+* Dataset shuffling in `ggml_fit()` follows R's RNG, so `set.seed()` reproduces the batch order.
+
 # ggmlR 0.9.2
 
 * `ag_from_nn()` converts more layers (`conv_1d`, `embedding`, `lstm`, `gru`, `batch_norm` after a convolution); `nn_from_ag()` converts back.

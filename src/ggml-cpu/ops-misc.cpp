@@ -248,6 +248,225 @@ void ggml_compute_forward_cross_entropy_loss_back(
     }
 }
 
+// ggml_compute_forward_cross_entropy_loss_ext (ggmlR extension)
+//
+// Per row, with lp = log-softmax(z) (never log(softmax)), p = exp(lp) and
+// u = 1 - p = -expm1(lp):
+//   f_c   = alpha_c * q_c,   q_c = target distribution (see ggml.h)
+//   loss  = -(1/N) sum_rows sum_c f_c * u_c^gamma * lp_c
+//   pg_c  = p_c * dL_c/dp_c = gamma * p_c * u_c^gamma * r_c - u_c^gamma,
+//           r_c = lp_c / u_c  (-> -1 as u_c -> 0)
+//   dz_j  = (1/N) * (f_j * pg_j - p_j * S),   S = sum_c f_c * pg_c
+// Written so that (1 - p)^(gamma - 1) never appears alone: finite for every
+// gamma >= 0, including 0 < gamma < 1 and p == 1 exactly.
+
+struct ce_ext_row {
+    const float   * logits;   // [nc]
+    const float   * dense;    // [nc] dense labels, or nullptr
+    int32_t         label;    // sparse label (used when dense == nullptr)
+    const float   * alpha;    // [nc] or nullptr
+    int64_t         nc;
+    float           eps;
+    float           gamma;
+};
+
+// Target weight f_c = alpha_c * q_c.
+static inline float ce_ext_f(const ce_ext_row & r, int64_t c) {
+    const float base = r.eps / (float) r.nc;
+    const float q = r.dense ? r.dense[c] * (1.0f - r.eps) + base
+                            : (c == r.label ? 1.0f - r.eps : 0.0f) + base;
+    return r.alpha ? r.alpha[c] * q : q;
+}
+
+// Row is skipped (contributes 0) when a sparse label lies outside [0, nc).
+static inline bool ce_ext_row_valid(const ce_ext_row & r) {
+    return r.dense != nullptr || (r.label >= 0 && r.label < r.nc);
+}
+
+// p * dL/dp for one class, from its log-probability.
+static inline float ce_ext_pg(float lp, float gamma) {
+    if (gamma == 0.0f) {
+        return -1.0f;
+    }
+    const float u  = -expm1f(lp);
+    const float ug = powf(u, gamma);
+    const float r  = u > 0.0f ? lp / u : -1.0f;
+    return gamma * expf(lp) * ug * r - ug;
+}
+
+static ce_ext_row ce_ext_make_row(const ggml_tensor * logits, const ggml_tensor * labels,
+                                  const ggml_tensor * alpha, int64_t i1, float eps, float gamma) {
+    ce_ext_row r;
+    r.nc     = logits->ne[0];
+    r.logits = (const float *)((const char *) logits->data + i1*logits->nb[1]);
+    if (labels->type == GGML_TYPE_F32) {
+        r.dense = (const float *)((const char *) labels->data + i1*labels->nb[1]);
+        r.label = -1;
+    } else {
+        // Sparse labels are contiguous with one index per row (checked by the
+        // constructor), whatever their shape.
+        r.dense = nullptr;
+        r.label = ((const int32_t *) labels->data)[i1];
+    }
+    r.alpha = alpha ? (const float *) alpha->data : nullptr;
+    r.eps   = eps;
+    r.gamma = gamma;
+    return r;
+}
+
+static void ggml_compute_forward_cross_entropy_loss_ext_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];   // logits
+    const ggml_tensor * src1 = dst->src[1];   // labels
+    const ggml_tensor * src2 = dst->src[2];   // alpha or NULL
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0));
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_scalar(dst) && dst->type == GGML_TYPE_F32);
+
+    float op[2];
+    memcpy(op, dst->op_params, sizeof(op));
+    const float eps   = op[0];
+    const float gamma = op[1];
+
+    const int64_t nc = src0->ne[0];
+    const int64_t nr = ggml_nrows(src0);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float * sums = (float *) params->wdata;
+    float * st   = ((float *) params->wdata) + nth + ith*nc;
+    ggml_float sum_thread = 0.0;
+
+    GGML_ASSERT(params->wsize >= sizeof(float) * (nth + nth * nc));
+
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t i1 = ir0; i1 < ir1; ++i1) {
+        const ce_ext_row r = ce_ext_make_row(src0, src1, src2, i1, eps, gamma);
+        if (!ce_ext_row_valid(r)) {
+            continue;
+        }
+
+        // st = log-softmax(logits)
+        float max = -INFINITY;
+        ggml_vec_max_f32(nc, &max, r.logits);
+        const ggml_float lse = ggml_vec_log_soft_max_f32(nc, st, r.logits, max);
+        ggml_vec_add1_f32(nc, st, st, -(float) lse);
+
+        ggml_float row = 0.0;
+        for (int64_t c = 0; c < nc; ++c) {
+            const float f = ce_ext_f(r, c);
+            if (f == 0.0f) {
+                continue;
+            }
+            const float lp = st[c];
+            const float ug = gamma == 0.0f ? 1.0f : powf(-expm1f(lp), gamma);
+            row += (ggml_float) f * ug * lp;
+        }
+        sum_thread += row;
+    }
+    sums[ith] = (float) sum_thread;
+    ggml_barrier(params->threadpool);
+
+    if (ith == 0) {
+        float * dp = (float *) dst->data;
+        ggml_vec_sum_f32(nth, dp, sums);
+        dp[0] *= -1.0f / (float) nr;
+    }
+}
+
+void ggml_compute_forward_cross_entropy_loss_ext(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            ggml_compute_forward_cross_entropy_loss_ext_f32(params, dst);
+            break;
+        default:
+            GGML_ABORT("cross_entropy_loss_ext: logits must be F32");
+    }
+}
+
+static void ggml_compute_forward_cross_entropy_loss_ext_back_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * grad = dst->src[0];   // scalar upstream gradient
+    const ggml_tensor * src0 = dst->src[1];   // logits
+    const ggml_tensor * src1 = dst->src[2];   // labels
+    const ggml_tensor * src2 = dst->src[3];   // alpha or NULL
+
+    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_is_contiguous(src0) && ggml_is_contiguous(grad));
+    GGML_ASSERT(ggml_are_same_shape(src0, dst));
+
+    float op[2];
+    memcpy(op, dst->op_params, sizeof(op));
+    const float eps   = op[0];
+    const float gamma = op[1];
+
+    const int64_t ith = params->ith;
+    const int64_t nth = params->nth;
+
+    const int64_t nc = src0->ne[0];
+    const int64_t nr = ggml_nrows(src0);
+
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    const float d_by_nr = ((const float *) grad->data)[0] / (float) nr;
+
+    for (int64_t i1 = ir0; i1 < ir1; i1++) {
+        float * ds0 = (float *)((char *) dst->data + i1*dst->nb[1]);
+        const ce_ext_row r = ce_ext_make_row(src0, src1, src2, i1, eps, gamma);
+        if (!ce_ext_row_valid(r)) {
+            memset(ds0, 0, nc*sizeof(float));
+            continue;
+        }
+
+        // ds0 = log-softmax(logits); kept in place for the second pass.
+        float max = -INFINITY;
+        ggml_vec_max_f32(nc, &max, r.logits);
+        const ggml_float lse = ggml_vec_log_soft_max_f32(nc, ds0, r.logits, max);
+        ggml_vec_add1_f32(nc, ds0, ds0, -(float) lse);
+
+        // S = sum_c f_c * pg_c
+        ggml_float S = 0.0;
+        for (int64_t c = 0; c < nc; ++c) {
+            const float f = ce_ext_f(r, c);
+            if (f != 0.0f) {
+                S += (ggml_float) f * ce_ext_pg(ds0[c], gamma);
+            }
+        }
+
+        // dz_j = (f_j * pg_j - p_j * S) / N
+        for (int64_t j = 0; j < nc; ++j) {
+            const float lp = ds0[j];
+            const float f  = ce_ext_f(r, j);
+            const float fp = f != 0.0f ? f * ce_ext_pg(lp, gamma) : 0.0f;
+            ds0[j] = (fp - expf(lp) * (float) S) * d_by_nr;
+        }
+    }
+}
+
+void ggml_compute_forward_cross_entropy_loss_ext_back(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->src[1]->type) {
+        case GGML_TYPE_F32:
+            ggml_compute_forward_cross_entropy_loss_ext_back_f32(params, dst);
+            break;
+        default:
+            GGML_ABORT("cross_entropy_loss_ext_back: logits must be F32");
+    }
+}
+
 static void ggml_compute_forward_opt_step_adamw_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

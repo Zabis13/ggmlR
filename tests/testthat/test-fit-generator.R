@@ -111,12 +111,11 @@ test_that("NULL ends the epoch and bad shapes fail fast", {
                "must return a list")
   expect_error(ggmlR:::.gen_next_batch(function() list(1, 2, 3)),
                "list of length 3")
-  # Multi-head is deliberately refused until the functional API step: a wrong
-  # label offset converges just as smoothly as a right one, so it cannot be
-  # validated by a "loss goes down" test.
+  # The low-level loop drives one input and one labels tensor; several inputs
+  # or heads go through a functional model (test-fit-generator-functional.R).
   expect_error(
     ggmlR:::.gen_next_batch(function() list(inputs = list(1, 2), labels = list(1, 2))),
-    "multi-head"
+    "one input and one label"
   )
 })
 

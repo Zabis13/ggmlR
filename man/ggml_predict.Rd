@@ -26,7 +26,9 @@ from \code{\link{ggml_compile}}. See the section on precision.}
 \item{...}{Additional arguments (ignored).}
 }
 \value{
-Matrix of predictions with shape \code{[N, output_units]}
+Matrix of predictions with shape \code{[N, output_units]}. A
+  multi-output functional model returns a list of such matrices, one per
+  head, named after the output layers (as in \code{loss}/\code{loss_weights}).
 }
 \description{
 Runs forward pass on input data and returns prediction probabilities

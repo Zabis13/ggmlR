@@ -27,8 +27,7 @@ ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, K = 1L)
 slot 0 is the final state, slot \code{k} the state \code{k} tokens before
 the end, each slot a block of \code{[d_state, head_dim, n_head, n_seqs]}.
 Slots older than the sequence are left untouched. \code{K > 1} needs a
-Mamba-2 \code{A} and is for inference only (the backward needs
-\code{K = 1}).}
+Mamba-2 \code{A}; it is differentiable like \code{K = 1}.}
 }
 \value{
 A flat tensor: outputs followed by the \code{K} state snapshots
@@ -67,10 +66,11 @@ wrong silently reads the state as output.
 
 \section{Training}{
 
-Differentiable with \code{K = 1}: the backward graph reaches
-\code{\link{ggml_ssm_scan_back}}, on the CPU and Vulkan. \code{K > 1} is for
-inference only -- the snapshots serve rollback, and a backward over them
-stops with an error.
+Differentiable for every \code{K}: the backward graph reaches
+\code{\link{ggml_ssm_scan_back}}, on the CPU and Vulkan. With \code{K > 1}
+a loss on a snapshot slot reaches the inputs too: the gradient of slot
+\code{k} joins the backward pass at the token whose state it holds.
+Slots older than the sequence were never written and get no gradient.
 }
 
 \seealso{

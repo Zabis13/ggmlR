@@ -532,6 +532,46 @@ test_that("an ssm_scan node differentiates inside a backward graph", {
   expect_gt(max(abs(gv)), 0)
 })
 
+test_that("an ssm_scan node with K > 1 differentiates inside a backward graph", {
+  # Formerly a GGML_ASSERT in the graph backward (no gradient through the
+  # snapshots). The loss reads only a snapshot slot, so a nonzero gradient
+  # proves the slot's gradient reaches the inputs.
+  ctx <- ggml_init(64 * 1024 * 1024)
+  on.exit(ggml_free(ctx))
+
+  set.seed(29L)
+  K <- 2L
+  p <- make_scan(ctx, n_seq_tokens = 3L)
+  ggml_set_f32(p$x,  runif(ggml_nelements(p$x),  -1, 1))
+  ggml_set_f32(p$dt, runif(ggml_nelements(p$dt), -1, 1))
+  ggml_set_f32(p$A,  -runif(ggml_nelements(p$A), 0.2, 1))
+  ggml_set_f32(p$B,  runif(ggml_nelements(p$B),  -1, 1))
+  ggml_set_f32(p$C,  runif(ggml_nelements(p$C),  -1, 1))
+  ggml_set_param(p$B)
+
+  out   <- ggml_ssm_scan(ctx, p$s, p$x, p$dt, p$A, p$B, p$C, p$ids, K = K)
+  n_y   <- ggml_nelements(p$x)
+  n_blk <- p$d_state * p$head_dim * p$n_head * p$n_seqs
+  slot1 <- ggml_view_1d(ctx, out, n_blk, (n_y + n_blk) * 4)
+  loss  <- ggml_sum(ctx, slot1)
+  ggml_set_loss(loss)
+  graph <- ggml_build_forward_expand_grads(ctx, loss)
+  ggml_build_backward_expand(ctx, graph)
+  ggml_graph_reset(graph)
+  ggml_graph_compute(ctx, graph)
+
+  g <- ggml_graph_get_grad(graph, p$B)
+  expect_false(is.null(g))
+  gv <- ggml_get_f32(g)
+  expect_true(all(is.finite(gv)))
+  expect_gt(max(abs(gv)), 0)
+  # Slot 1 is the state after token nt-2, so the last token's B cannot reach
+  # it: that part of d_B must be exactly zero.
+  gm <- array(gv, c(p$d_state, 1L, p$n_seq_tokens, p$n_seqs))
+  expect_true(all(gm[, , p$n_seq_tokens, ] == 0))
+  expect_gt(max(abs(gm[, , seq_len(p$n_seq_tokens - 1L), ])), 0)
+})
+
 # ---------------------------------------------------------------------------
 # Mixed-backend gradients
 #

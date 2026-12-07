@@ -368,7 +368,13 @@ clip_grad_norm <- function(params, grads, max_norm) {
 #'   (a ready optimizer object cannot be passed, since those parameters are
 #'   created inside \code{dp_train()}).  The result must have \code{$step()}
 #'   and \code{$zero_grad()} methods.  \code{NULL} (default) uses
-#'   \code{optimizer_adam(params, lr = lr)}.
+#'   \code{optimizer_adam(params, lr = lr)}.  To schedule the learning rate
+#'   the factory returns \code{list(optimizer = , scheduler = )} instead, the
+#'   scheduler built on that optimizer, e.g.
+#'   \code{function(p) { o <- optimizer_adam(p, lr = 1e-3); list(optimizer = o,
+#'   scheduler = lr_scheduler_cosine(o, T_max = 100L)) }}; its \code{$step()}
+#'   is called once per iteration, after the optimizer step (so step-based
+#'   schedulers count iterations, not epochs).
 #' @param max_norm Gradient clipping threshold (default \code{Inf} = no clip).
 #' @param verbose Print loss every \code{verbose} iterations, or \code{FALSE}
 #'   to suppress output.
@@ -381,6 +387,8 @@ clip_grad_norm <- function(params, grads, max_norm) {
 #'       count) is bound to the parameters of replica 0, i.e. to
 #'       \code{params} / \code{model} above; keep using it with that model
 #'       to continue training.}
+#'     \item{\code{scheduler}}{The scheduler, or \code{NULL} when the factory
+#'       returned an optimizer alone.}
 #'   }
 #' @export
 #' @examples
@@ -473,9 +481,22 @@ dp_train <- function(make_model,
   } else {
     optimizer(replicas[[1L]]$parameters())
   }
+  # The factory may also return list(optimizer = , scheduler = ): the scheduler
+  # has to be built on the optimizer, which only exists in here.
+  sched <- NULL
+  if (is.list(opt) && !is.function(opt$step) && !is.null(opt$optimizer)) {
+    sched <- opt$scheduler
+    opt   <- opt$optimizer
+    if (!is.null(sched) && !is.function(sched$step)) {
+      stop("The scheduler returned by the 'optimizer' factory must have a ",
+           "$step() method (e.g. lr_scheduler_cosine(opt, T_max = n_iter)).",
+           call. = FALSE)
+    }
+  }
   if (!is.function(opt$step) || !is.function(opt$zero_grad)) {
     stop("The 'optimizer' factory must return an object with $step() and ",
-         "$zero_grad() methods.", call. = FALSE)
+         "$zero_grad() methods, or list(optimizer = , scheduler = ).",
+         call. = FALSE)
   }
 
   # ---- helper: copy weights from replica 0 to replica i ----
@@ -600,6 +621,7 @@ dp_train <- function(make_model,
     # optimizer step on replica 0
     opt$step(avg_grads)
     opt$zero_grad()
+    if (!is.null(sched)) sched$step()   # one scheduler step per iteration
 
     # broadcast updated weights to all other replicas
     if (n_gpu > 1L) {
@@ -617,7 +639,8 @@ dp_train <- function(make_model,
     params       = replicas[[1L]]$parameters(),
     loss_history = loss_history,
     model        = replicas[[1L]],
-    optimizer    = opt
+    optimizer    = opt,
+    scheduler    = sched
   )
 }
 

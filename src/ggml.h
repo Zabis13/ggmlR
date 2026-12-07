@@ -636,6 +636,11 @@ extern "C" {
         // column, the bias gradient fused into the weight gradient. See
         // ggml_out_prod_rowsum().
         GGML_OP_OUT_PROD_ROWSUM,
+        // ggmlR extension: cross-entropy with sparse (I32) or dense (F32)
+        // labels, label smoothing, focal term and per-class weights. See
+        // ggml_cross_entropy_loss_ext().
+        GGML_OP_CROSS_ENTROPY_LOSS_EXT,
+        GGML_OP_CROSS_ENTROPY_LOSS_EXT_BACK,
 
         GGML_OP_COUNT,
     };
@@ -3158,6 +3163,46 @@ extern "C" {
             struct ggml_tensor  * a,  // logits
             struct ggml_tensor  * b,  // labels
             struct ggml_tensor  * c); // gradients of cross_entropy_loss result
+
+    // ggmlR extension: generalised cross-entropy, numerically stable for any
+    // logits (computed through log-softmax, never log(softmax)).
+    //
+    //   q_c  = labels_c * (1 - eps) + eps / C                (dense labels)
+    //   q_c  = (c == label ? 1 - eps : 0) + eps / C           (sparse labels)
+    //   loss = -(1/N) * sum_rows sum_c alpha_c * q_c * (1 - p_c)^gamma * log p_c
+    //
+    // with p = softmax(logits) over ne[0] = C and N = number of rows.
+    // gamma = 0, eps = 0, alpha = NULL is exactly ggml_cross_entropy_loss().
+    // The focal factor (1 - p_c)^gamma is applied to every class with weight
+    // q_c (Keras CategoricalFocalCrossentropy convention), not only to the
+    // true class -- the two agree only when eps = 0.
+    //
+    //   a      logits, F32, contiguous rows [C, ...]
+    //   b      labels: I32 with one 0-based class index per row (nelements ==
+    //          nrows(a)), or F32 with the same shape as a. Dense labels are not
+    //          normalised: they need not sum to 1. A sparse index outside
+    //          [0, C) makes its row contribute 0 to the loss and the gradient
+    //          (it is never read out of bounds); the row still counts in N.
+    //   c      per-class weights alpha, F32 with C elements, or NULL (all 1)
+    //   eps    label smoothing in [0, 1]
+    //   gamma  focal exponent >= 0 (any value, 0 < gamma < 1 included)
+    // No gradient is defined for b or c.
+    GGML_API struct ggml_tensor * ggml_cross_entropy_loss_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,      // logits
+            struct ggml_tensor  * b,      // labels (I32 sparse / F32 dense)
+            struct ggml_tensor  * c,      // alpha [C] or NULL
+            float                 eps,
+            float                 gamma);
+
+    GGML_API struct ggml_tensor * ggml_cross_entropy_loss_ext_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,      // logits
+            struct ggml_tensor  * b,      // labels
+            struct ggml_tensor  * c,      // alpha or NULL
+            struct ggml_tensor  * d,      // gradient of the loss (scalar)
+            float                 eps,
+            float                 gamma);
 
     // AdamW optimizer step
     // Paper: https://arxiv.org/pdf/1711.05101v3.pdf

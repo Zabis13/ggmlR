@@ -10,6 +10,8 @@
 \alias{ggml_opt_loss_type_mae}
 \alias{ggml_opt_loss_type_huber}
 \alias{ggml_opt_loss_type_binary_cross_entropy}
+\alias{ggml_opt_loss_type_sparse_cross_entropy}
+\alias{ggml_opt_loss_type_custom}
 \alias{ggml_opt_optimizer_type_adamw}
 \alias{ggml_opt_optimizer_type_sgd}
 \title{Loss and optimizer type constants}
@@ -29,6 +31,10 @@ ggml_opt_loss_type_mae()
 ggml_opt_loss_type_huber()
 
 ggml_opt_loss_type_binary_cross_entropy()
+
+ggml_opt_loss_type_sparse_cross_entropy()
+
+ggml_opt_loss_type_custom()
 
 ggml_opt_optimizer_type_adamw()
 
@@ -75,6 +81,16 @@ Loss types:
     a single-unit binary output. Inputs are clamped away from 0 and 1
     internally, since \code{log(0)} would otherwise poison the whole
     batch.}
+  \item{\code{ggml_opt_loss_type_sparse_cross_entropy()}}{Cross entropy
+    with class-index labels: one 0-based index per output row instead of a
+    one-hot row. Internally the dataset holds the index as an F32 value
+    (one label element per row), which the graph casts to an integer once;
+    indices must be whole numbers in \code{[0, C)}, \code{C <= 2^24}.
+    Supports the same \code{label_smoothing} / \code{focal_gamma} /
+    \code{focal_alpha} options as cross entropy.}
+  \item{\code{ggml_opt_loss_type_custom()}}{A loss built by a user
+    function from ggml ops; see the \code{loss_ext} argument of
+    \code{\link{ggml_opt_init_for_fit}}.}
 }
 
 Optimizer types:

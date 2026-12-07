@@ -1047,15 +1047,16 @@ ggml_layer_dense <- function(model, units, activation = NULL, input_shape = NULL
 #'   \item Results are fully deterministic and reproducible without setting a seed.
 #' }
 #'
-#' @note With \code{stochastic = TRUE} the Bernoulli mask is regenerated once
-#'   per epoch (not per batch), because \code{ggml_opt_fit} processes all
-#'   batches inside a single C call.  This is weaker than per-batch dropout
-#'   but stronger than the deterministic variant.
+#' @note With \code{stochastic = TRUE} the Bernoulli mask is redrawn before
+#'   every training batch (in \code{ggml_fit()}, \code{\link{ggml_fit_generator}}
+#'   and a \code{\link{ggml_trainer}}'s \code{$step()}), from R's RNG, so
+#'   \code{set.seed()} reproduces a run. Validation batches and a trainer's
+#'   \code{$eval()} run with dropout off, like inference.
 #'
 #' @param model A \code{ggml_sequential_model} or \code{ggml_tensor_node}.
 #' @param rate Dropout rate in \code{[0, 1)}.  Fraction of units to "drop".
 #' @param stochastic Logical.  If \code{TRUE}, use inverted dropout with a
-#'   random Bernoulli mask regenerated each epoch (proper regularization).
+#'   random Bernoulli mask redrawn every training batch (proper regularization).
 #'   If \code{FALSE} (default), use deterministic scaling by
 #'   \code{(1 - rate)} — cheaper but weaker regularization.
 #' @param name Optional layer name.
@@ -1931,9 +1932,16 @@ nn_build_dropout <- function(ctx, input_tensor, layer, training = TRUE) {
   # dropout sits between convolutions.
   if (!ggml_is_contiguous(input_tensor)) input_tensor <- ggml_cont(ctx, input_tensor)
   stochastic <- isTRUE(layer$config$stochastic)
-  if (stochastic && !is.null(layer$weights$mask)) {
-    # Inverted dropout: input * mask * (1 / (1 - rate))
-    out <- ggml_mul(ctx, input_tensor, layer$weights$mask)
+  if (stochastic && !is.null(layer$dropout_mask)) {
+    # Inverted dropout: input * mask * (1 / (1 - rate)). The mask (made by
+    # nn_build_graph, [prod(input_shape), batch]) is laid over the input's own
+    # layout. It is kept out of layer$weights, so it is never saved or copied
+    # as a weight.
+    mask <- layer$dropout_mask
+    ne <- ggml_tensor_shape(input_tensor)
+    if (!identical(ne, ggml_tensor_shape(mask)))
+      mask <- ggml_reshape_4d(ctx, mask, ne[1], ne[2], ne[3], ne[4])
+    out <- ggml_mul(ctx, input_tensor, mask)
     ggml_scale(ctx, out, 1.0 / (1.0 - layer$config$rate))
   } else {
     # Deterministic expected-value scaling

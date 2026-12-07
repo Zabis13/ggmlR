@@ -2,7 +2,7 @@
 % Please edit documentation in R/fit_generator.R
 \name{ggml_fit_generator}
 \alias{ggml_fit_generator}
-\title{Train a Sequential Model from a Generator}
+\title{Train a Model from a Generator}
 \usage{
 ggml_fit_generator(
   model,
@@ -20,9 +20,12 @@ ggml_fit_generator(
 )
 }
 \arguments{
-\item{model}{A compiled \code{ggml_sequential_model}}
+\item{model}{A compiled \code{ggml_sequential_model} or
+\code{ggml_functional_model}}
 
-\item{generator}{Function of no arguments yielding \code{list(x, y)} for one
+\item{generator}{Function of no arguments yielding \code{list(x, y)} (for a
+functional model also the \code{list(inputs =, labels =)} form, see
+Details) for one
 batch, or \code{NULL} to end the epoch. Mutually exclusive with \code{x}/
 \code{y}. Batches are in the same R layout those arguments take, and must
 contain exactly \code{batch_size} samples. A finite generator has to reset
@@ -61,15 +64,47 @@ generator already exhausted by training yields nothing, so pass a fresh one.}
 The trained model, invisibly.
 }
 \description{
-Streaming counterpart of \code{\link{ggml_fit}} for sequential models:
-batches are pulled from a generator instead of being sliced out of a matrix
-held in memory. Reachable either directly or as
+Streaming counterpart of \code{\link{ggml_fit}}: batches are pulled from a
+generator instead of being sliced out of a matrix held in memory. Takes
+sequential and functional models. Reachable either directly or as
 \code{ggml_fit(model, generator = ...)}.
 }
 \details{
 Batches are given in the same R layout that \code{x} and \code{y} use; the
 column-major conversion ggml wants happens internally, which is also what
 lets a recorded batch feed batch-norm calibration unchanged.
+
+\strong{Functional models.} Any number of inputs and outputs. A batch is
+\code{list(inputs = list(x1, x2, ...), labels = list(y1, y2, ...))}, or the
+plain \code{list(x, y)} for one input and one output. Inputs are in model
+input order. Labels are matched to the outputs by name when every label is
+named (\code{labels = list(out_a = ya, out_b = yb)}) and by position
+otherwise, and every output needs one -- unlike \code{ggml_fit(x, y)} with a
+plain matrix \code{y}, nothing is trained implicitly on the last output only.
+To leave an output untrained, give it a zero loss weight in
+\code{\link{ggml_compile}}. Labels are matrices \code{[N, width]} with the
+output's width; class indices are not taken, one-hot encode them (as for
+\code{ggml_fit(x, y)}). Each batch is checked before it reaches the graph:
+input and label count, equal row counts, widths, numeric type and absence of
+\code{NA}/\code{NaN}. Functional models with \code{batch_norm} are refused
+for now: their running statistics are calibrated on the training data after
+the fit, which a generator cannot replay.
+
+\strong{Order and batches.} The generator owns the order of its data: there
+is no shuffling here, and nothing draws from R's RNG except stochastic
+dropout masks. Every batch must hold exactly \code{batch_size} samples; any
+other size is an error naming the expected and received sizes. (In-memory
+\code{ggml_fit(x, y)} instead drops the remainder that does not fill a last
+batch.)
+
+\strong{Epochs.} \code{epochs} is the number of epochs this call runs, not
+the number of the last one (Keras counts the latter). With
+\code{initial_epoch = k} the epochs are numbered \code{k + 1} to
+\code{k + epochs} everywhere the number is visible: callbacks, learning-rate
+schedules, the progress output and the \code{epochs} column of the history.
+A finite generator that returns \code{NULL} before \code{steps_per_epoch}
+batches is an error naming the step; without \code{steps_per_epoch} the
+epoch simply ends there.
 }
 \seealso{
 \code{\link{ggml_fit_opt_gen}} for the low-level loop this wraps.

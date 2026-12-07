@@ -4295,9 +4295,9 @@ struct ggml_tensor * ggml_ssm_scan(
 // has no gradient. A ggml op yields one tensor, and packing them keeps the
 // recurrence from being replayed once per input.
 //
-// `grad` is the gradient of the packed forward result, so it carries both the
-// output gradients and the final-state gradient, exactly as ggml_ssm_scan()
-// laid them out.
+// `grad` is the gradient of the packed forward result, so it carries the
+// output gradients and the gradients of all K state snapshots (slot 0 = the
+// final state), exactly as ggml_ssm_scan_ext() laid them out.
 
 struct ggml_tensor * ggml_ssm_scan_back(
         struct ggml_context * ctx,
@@ -4327,9 +4327,16 @@ struct ggml_tensor * ggml_ssm_scan_back(
     GGML_ASSERT(ids->ne[0] == n_seqs);
     GGML_ASSERT(A->ne[1]  == n_head);
     GGML_ASSERT(A->ne[0] == 1 || A->ne[0] == d_state);
-    // The forward result is nelements(x) outputs plus one state block per seq.
-    GGML_ASSERT(ggml_nelements(grad) ==
-        ggml_nelements(x) + d_state*head_dim*n_head*n_seqs);
+    // The forward result is nelements(x) outputs plus K state blocks (one per
+    // snapshot slot), each [d_state, head_dim, n_head, n_seqs]; K is read back
+    // from the size of the gradient. Slot k is the state k tokens before the
+    // end, so its gradient joins the backward carry at token nt-1-k.
+    const int64_t n_state_blk = d_state*head_dim*n_head*n_seqs;
+    GGML_ASSERT(ggml_nelements(grad) > ggml_nelements(x));
+    GGML_ASSERT((ggml_nelements(grad) - ggml_nelements(x)) % n_state_blk == 0);
+    const int64_t K = (ggml_nelements(grad) - ggml_nelements(x)) / n_state_blk;
+    GGML_ASSERT(K >= 1 && K <= INT32_MAX);
+    GGML_ASSERT(A->ne[0] == 1 || K == 1);   // snapshots exist for Mamba-2 only
 
     const int64_t n_out =
         d_state*head_dim*n_head*n_seqs +   // d_s (only the rows ids selects)
@@ -4350,6 +4357,8 @@ struct ggml_tensor * ggml_ssm_scan_back(
     result->src[5] = C;
     result->src[6] = ids;
     result->src[7] = grad;
+
+    ggml_set_op_params_i32(result, 0, (int32_t) K);
 
     return result;
 }
@@ -5015,6 +5024,88 @@ struct ggml_tensor * ggml_cross_entropy_loss_back(
     result->src[0] = a;
     result->src[1] = b;
     result->src[2] = c;
+
+    return result;
+}
+
+// ggml_cross_entropy_loss_ext (ggmlR extension)
+//
+// All shape/type validation lives here, at graph-build time, so that a bad
+// combination is reported when the graph is built rather than inside a kernel.
+// The Vulkan supports_op check must accept exactly the same set.
+
+static void ggml_cross_entropy_loss_ext_check(
+        const struct ggml_tensor * a,
+        const struct ggml_tensor * b,
+        const struct ggml_tensor * c,
+        float                      eps,
+        float                      gamma) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && "cross_entropy_loss_ext: logits must be F32");
+    GGML_ASSERT(ggml_is_contiguous(a)    && "cross_entropy_loss_ext: logits must be contiguous");
+    if (b->type == GGML_TYPE_I32) {
+        GGML_ASSERT(ggml_is_contiguous(b) && ggml_nelements(b) == ggml_nrows(a) &&
+            "cross_entropy_loss_ext: sparse labels must be contiguous I32 with one index per logits row");
+    } else if (b->type == GGML_TYPE_F32) {
+        GGML_ASSERT(ggml_is_contiguous(b) && ggml_are_same_shape(a, b) &&
+            "cross_entropy_loss_ext: dense labels must be contiguous F32 with the shape of the logits");
+    } else {
+        GGML_ABORT("cross_entropy_loss_ext: labels must be I32 (sparse) or F32 (dense)");
+    }
+    if (c) {
+        GGML_ASSERT(c->type == GGML_TYPE_F32 && ggml_is_contiguous(c) && ggml_nelements(c) == a->ne[0] &&
+            "cross_entropy_loss_ext: alpha must be contiguous F32 with one weight per class (ne[0] of the logits)");
+    }
+    GGML_ASSERT(eps >= 0.0f && eps <= 1.0f && "cross_entropy_loss_ext: eps must be in [0, 1]");
+    GGML_ASSERT(gamma >= 0.0f && isfinite(gamma) && "cross_entropy_loss_ext: gamma must be finite and >= 0");
+}
+
+static void ggml_cross_entropy_loss_ext_set_params(struct ggml_tensor * t, float eps, float gamma) {
+    // memcpy rather than a float* cast of op_params (strict aliasing).
+    float params[2] = { eps, gamma };
+    memcpy(t->op_params, params, sizeof(params));
+}
+
+struct ggml_tensor * ggml_cross_entropy_loss_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * c,
+        float                 eps,
+        float                 gamma) {
+    ggml_cross_entropy_loss_ext_check(a, b, c, eps, gamma);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, a->type, 1);
+    ggml_cross_entropy_loss_ext_set_params(result, eps, gamma);
+
+    result->op     = GGML_OP_CROSS_ENTROPY_LOSS_EXT;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = c;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_cross_entropy_loss_ext_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * d,
+        float                 eps,
+        float                 gamma) {
+    ggml_cross_entropy_loss_ext_check(a, b, c, eps, gamma);
+    GGML_ASSERT(ggml_is_scalar(d) && d->type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+    ggml_cross_entropy_loss_ext_set_params(result, eps, gamma);
+
+    // src[0] = upstream gradient, like CROSS_ENTROPY_LOSS_BACK; alpha last so
+    // that a NULL alpha leaves no hole before a used source.
+    result->op     = GGML_OP_CROSS_ENTROPY_LOSS_EXT_BACK;
+    result->src[0] = d;
+    result->src[1] = a;
+    result->src[2] = b;
+    result->src[3] = c;
 
     return result;
 }

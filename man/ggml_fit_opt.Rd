@@ -21,7 +21,9 @@ ggml_fit_opt(
   silent = FALSE,
   loss_mask_ne0 = NULL,
   weight_decay = 0,
-  max_grad_norm = NULL
+  max_grad_norm = NULL,
+  dropout_masks = NULL,
+  before_epoch = NULL
 )
 }
 \arguments{
@@ -75,6 +77,14 @@ Ignored by every other loss type.}
 
 \item{max_grad_norm}{Global-norm gradient clipping, as for
 \code{\link{ggml_opt_init_for_fit}}; \code{NULL} = off.}
+
+\item{dropout_masks}{Stochastic dropout masks of the graph
+(\code{graph_info$dropout_masks}), redrawn per training batch; see
+\code{\link{ggml_opt_epoch}}.}
+
+\item{before_epoch}{Optional \code{function(epoch, idata_split)} called
+before each epoch's training pass, after the per-epoch shuffle; used by
+\code{ggml_fit(augment = )} to rewrite the training rows of the dataset.}
 }
 \value{
 Data frame with columns epoch, train_loss, train_accuracy, val_loss, val_accuracy

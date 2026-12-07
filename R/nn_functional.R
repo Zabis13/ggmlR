@@ -2100,7 +2100,16 @@ nn_build_functional_node <- function(node, built_tensors, built_shapes,
         mask  <- ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, ne, batch_size)
         nm    <- if (!is.null(node$config$name)) node$config$name else node$id
         ggml_set_name(mask, paste0(nm, "_mask"))
-        out <- ggml_mul(ctx_compute, input_t, mask)
+        # Lay the [ne, batch] mask over the input's own layout (e.g. 4D
+        # [W, H, C, N] after a conv), as the sequential dropout layer does;
+        # a 2D mask does not broadcast against a 4D input in ggml_mul.
+        if (!ggml_is_contiguous(input_t)) input_t <- ggml_cont(ctx_compute, input_t)
+        ne_in <- ggml_tensor_shape(input_t)
+        mask_v <- mask
+        if (!identical(ne_in, ggml_tensor_shape(mask)))
+          mask_v <- ggml_reshape_4d(ctx_compute, mask, ne_in[1], ne_in[2],
+                                    ne_in[3], ne_in[4])
+        out <- ggml_mul(ctx_compute, input_t, mask_v)
         out <- ggml_scale(ctx_compute, out, 1.0 / (1.0 - node$config$rate))
         list(tensor = out, weights = list(mask = mask))
       } else {
@@ -2743,12 +2752,13 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
       for (p in w$rope_pos) {
         ggml_backend_tensor_set_data(p, seq_len(ggml_nelements(p)) - 1L)
       }
-      # Attention-dropout mask: sampled here and resampled per batch alongside
-      # the dropout layers' masks. All-ones until then, i.e. the identity.
+      # Attention-dropout mask: resampled per training batch alongside the
+      # dropout layers' masks. Until then 1 - rate, which the layer's
+      # 1/(1 - rate) scale turns into the identity.
       if (!is.null(w$attn_drop_mask)) {
         n <- ggml_nelements(w$attn_drop_mask)
         ggml_backend_tensor_set_data(w$attn_drop_mask,
-          as.numeric(stats::runif(n) >= w$attn_drop_rate))
+                                     rep(1.0 - w$attn_drop_rate, n))
       }
       if (is_shareable) initialized_layer_ids <- c(initialized_layer_ids, layer_id)
 
@@ -2764,10 +2774,12 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
       if (is_shareable) initialized_layer_ids <- c(initialized_layer_ids, layer_id)
 
     } else if (node$node_type == "dropout" && !is.null(w$mask)) {
-      # Stochastic dropout: initialize mask to all-ones (identity until first epoch update)
+      # Stochastic dropout: 1 - rate until the first training batch, i.e. the
+      # identity once the layer scales by 1/(1 - rate). (All-ones, as before,
+      # scaled the activations up by that factor.)
       n <- ggml_nelements(w$mask)
-      ggml_backend_tensor_set_data(w$mask, rep(1.0, n))
-      # mask is NOT a param -- not trained, updated externally each epoch
+      ggml_backend_tensor_set_data(w$mask, rep(1.0 - node$config$rate, n))
+      # mask is NOT a param -- not trained, redrawn per training batch
     }
     # input / flatten / add / concatenate / custom / max_pooling_2d / det.dropout
     # have no weights
@@ -2806,6 +2818,8 @@ nn_build_functional_graph <- function(model, batch_size, training = FALSE,
     }
   }
 
+  if (training) nn_apply_train_precision(model, output_tensors)
+
   list(
     ctx_weights   = ctx_weights,
     ctx_compute   = ctx_compute,
@@ -2834,10 +2848,12 @@ ggml_compile.ggml_functional_model <- function(model,
                                                 loss_weights = NULL,
                                                 weight_decay = 0,
                                                 predict_precision = "default",
+                                                train_precision = "default",
                                                 max_grad_norm = NULL) {
   nn_validate_compilation(optimizer, loss, metrics)
   weight_decay <- nn_check_weight_decay(weight_decay)
   predict_precision <- nn_check_precision(predict_precision, "predict_precision")
+  train_precision <- match.arg(train_precision, NN_MATMUL_PRECISIONS)
 
   # Resolve loss/loss_weights against the output heads now, so a mismatch is
   # reported at compile time rather than part-way into training.
@@ -2903,6 +2919,7 @@ ggml_compile.ggml_functional_model <- function(model,
   model$compilation$max_grad_norm <-
     if (nn_check_max_grad_norm(max_grad_norm) > 0) as.numeric(max_grad_norm) else NULL
   model$compilation$predict_precision <- predict_precision
+  model$compilation$train_precision <- train_precision
   model$compilation$output_names <- output_names
   # Record requested vs actually-used backend so a silent "auto" -> CPU
   # fallback is inspectable later (see ggml_model_backend()).
@@ -2956,6 +2973,15 @@ nn_prepare_x <- function(model, x) {
     stop("For multi-input models x must be a list: list(x1, x2, ...)")
   if (length(x) != n_inputs)
     stop("x has ", length(x), " elements but model has ", n_inputs, " inputs.")
+  # Token indices of every int32 input: the GPU/CPU get_rows kernels assert on
+  # an index outside the table, so refuse it here with the input named.
+  for (i in seq_len(n_inputs)) {
+    vocab <- nn_input_vocab(model, i)
+    if (!is.null(vocab))
+      tryCatch(nn_check_index_range(x[[i]], vocab), error = function(e)
+        stop(sprintf("input '%s': %s", model$inputs[[i]]$config$name,
+                     conditionMessage(e)), call. = FALSE))
+  }
 
   ne_per_input <- vapply(model$inputs, function(inp) as.integer(prod(inp$config$shape)), integer(1))
   # Each xi arrives as a matrix [N, ne_i] or, for a sequence/image input, as an
@@ -2998,18 +3024,26 @@ nn_fill_inputs <- function(x_ggml, ne_per_input, input_tensors, batch_size, samp
 # contiguous run. The multi-input path has no ggml_opt_dataset to permute, so
 # shuffling there is done by handing this function a permuted index vector.
 nn_fill_inputs_idx <- function(x_ggml, ne_per_input, input_tensors, samp_idx) {
-  ne_total <- sum(ne_per_input)
+  chunks <- nn_gather_inputs_idx(x_ggml, ne_per_input, samp_idx)
   for (i in seq_along(input_tensors)) {
+    ggml_backend_tensor_set_data(input_tensors[[i]], chunks[[i]])
+  }
+}
+
+# The gathering half of nn_fill_inputs_idx(): one vector per input, holding that
+# input's block of each requested sample, in sample order.
+nn_gather_inputs_idx <- function(x_ggml, ne_per_input, samp_idx) {
+  ne_total <- sum(ne_per_input)
+  lapply(seq_along(ne_per_input), function(i) {
     ne_i <- ne_per_input[i]
     # offsets of this input's block within each sample's interleaved row
     inp_offset <- sum(ne_per_input[seq_len(i - 1L)])
     # collect ne_i values for each requested sample
-    chunk <- unlist(lapply(samp_idx, function(s) {
+    unlist(lapply(samp_idx, function(s) {
       base <- s * ne_total + inp_offset
       x_ggml[(base + 1L):(base + ne_i)]
     }), use.names = FALSE)
-    ggml_backend_tensor_set_data(input_tensors[[i]], chunk)
-  }
+  })
 }
 
 # Gather the label rows for a set of 0-based sample indices.
@@ -3142,7 +3176,6 @@ nn_bn_calibrate_functional <- function(model, x) {
 #' @param x Training data (matrix or array).
 #' @param y Training labels (matrix, one-hot encoded).
 #' @param epochs Number of training epochs (default: 1).
-#' @param batch_size Batch size (default: 32).
 #' @param validation_split Fraction of data for validation (default: 0).
 #' @param validation_data Optional list(x_val, y_val). Overrides validation_split.
 #' @param verbose 0 = silent, 1 = progress (default: 1).
@@ -3150,6 +3183,15 @@ nn_bn_calibrate_functional <- function(model, x) {
 #'   shuffled once before the train/validation split, then the training portion
 #'   is reshuffled each epoch while the validation portion stays fixed.  Set to
 #'   \code{FALSE} for time series or exactly reproducible runs.
+#'   Functional models: a single-input model shuffles inside ggml's optimizer
+#'   with its own C generator (seeded from R's RNG at the first shuffle), a
+#'   multi-input model in R with \code{sample()}. Both follow
+#'   \code{set.seed()}, but the same seed gives different orders on the two
+#'   paths.
+#' @param batch_size Batch size (default: 32). The graph is built for exactly
+#'   this many samples, so only whole batches are trained: a remainder that
+#'   does not fill a last batch is dropped (with a message when
+#'   \code{verbose > 0}).
 #' @param callbacks List of callback objects, e.g.
 #'   \code{\link{ggml_callback_early_stopping}} or an LR scheduler.  Each is a
 #'   list with any of \code{on_train_begin(logs, state)} (once per fit, before
@@ -3173,7 +3215,17 @@ nn_bn_calibrate_functional <- function(model, x) {
 #'   same rules as for sequential models (see \code{class_weight} and
 #'   \code{sample_weight} above). Functional models: one trained output only;
 #'   weighted \code{mean_squared_error} needs a single-input model.
-#' @param ... Additional arguments (ignored).
+#' @param generator Functional models: a function of no arguments yielding one
+#'   batch, or \code{NULL} when exhausted, instead of \code{x}/\code{y}. A batch
+#'   is \code{list(inputs = list(x1, x2, ...), labels = list(y1, y2, ...))} or,
+#'   for one input and one output, \code{list(x, y)}; data in the same R layout
+#'   as \code{x}/\code{y}. Labels are matched to the outputs by name when named
+#'   and by position otherwise, and every output needs one. Forwarded to
+#'   \code{\link{ggml_fit_generator}} with \code{...}; see there for the full
+#'   contract.
+#' @param ... With \code{generator}: \code{steps_per_epoch},
+#'   \code{initial_epoch}, \code{validation_generator}, \code{validation_steps}
+#'   (passed on to \code{\link{ggml_fit_generator}}). Otherwise ignored.
 #' @export
 ggml_fit.ggml_functional_model <- function(model, x, y,
                                             epochs = 1L,
@@ -3185,7 +3237,41 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
                                             callbacks = list(),
                                             class_weight = NULL,
                                             sample_weight = NULL,
+                                            augment = NULL,
+                                            generator = NULL,
                                             ...) {
+  # Streaming path, as for sequential models: the arguments defined in terms of
+  # a whole dataset are rejected rather than ignored; `shuffle` is inert, the
+  # generator owns its order.
+  if (!is.null(generator)) {
+    if (!missing(x) || !missing(y)) {
+      stop("Give either 'x'/'y' or 'generator', not both.", call. = FALSE)
+    }
+    if (!identical(validation_split, 0.0) && validation_split > 0) {
+      stop("'validation_split' needs the total number of samples in order to ",
+           "cut a tail off it, which a generator does not have. Use ",
+           "'validation_generator' with 'validation_steps' instead.",
+           call. = FALSE)
+    }
+    if (!is.null(validation_data)) {
+      stop("'validation_data' is not used with a generator; pass ",
+           "'validation_generator' with 'validation_steps' instead.",
+           call. = FALSE)
+    }
+    if (!is.null(class_weight) || !is.null(sample_weight)) {
+      stop("'class_weight'/'sample_weight' are applied to a whole dataset ",
+           "before training and are not supported with a generator; scale the ",
+           "labels inside the generator instead.", call. = FALSE)
+    }
+    if (!is.null(augment)) {
+      stop("'augment' rewrites an in-memory dataset each epoch; with a ",
+           "generator, augment each batch inside the generator instead.",
+           call. = FALSE)
+    }
+    return(ggml_fit_generator(model, generator = generator, epochs = epochs,
+                              batch_size = batch_size, verbose = verbose,
+                              callbacks = callbacks, ...))
+  }
   if (!model$compiled) {
     stop("Model must be compiled before training. Call ggml_compile() first.")
   }
@@ -3196,6 +3282,14 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
   x_ggml        <- xp$x_ggml
   ne_per_input  <- xp$ne_per_input
   ne_datapoint  <- sum(ne_per_input)   # total elements per sample across all inputs
+
+  # augment: the first input only (the image), several inputs or not.
+  aug_shape <- model$inputs[[1L]]$config$shape
+  .aug_check_fit(augment, aug_shape,
+                 identical(model$inputs[[1L]]$config$dtype, "int32"))
+  if (!is.null(augment))
+    .aug_check_images(if (is.list(x) && !is.array(x)) x[[1L]] else x,
+                      "ggml_fit(augment = ), first input")
 
   # Multi-output: `y` arrives as a list of matrices, one per head. They are
   # concatenated column-wise into the single label matrix the dataset holds;
@@ -3437,6 +3531,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
     )
     ggml_backend_tensor_set_data(ggml_opt_dataset_data(dataset),   x_ggml)
     ggml_backend_tensor_set_data(ggml_opt_dataset_labels(dataset), y_ggml)
+    # augment: each epoch rewrites the training rows from this original copy.
+    augment_hook <- .aug_dataset_hook(augment, x_ggml, aug_shape, dataset)
     # Weighted MSE: [1, ndata] (one weight per sample) or [n_out, ndata] (a
     # per-output mask, transposed like the labels), as in the sequential path.
     if (use_weighted_mse) {
@@ -3449,6 +3545,7 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
 
     graph_info <- nn_build_functional_graph(model, batch_size, training = TRUE,
                                             logits_output = use_ce_loss)
+    .ggml_fit_ctx_push(model, graph_info); on.exit(.ggml_fit_ctx_pop(), add = TRUE)
     fit_input  <- graph_info$inputs[[1L]]
     # Every output head is trained, not just the last one. graph_info$outputs is
     # in the same order as model$outputs, hence as loss_spec.
@@ -3467,10 +3564,6 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
       if (length(fit_outputs) != n_head) {
         stop("Model has ", n_head, " compiled output heads but the built graph ",
              "produced ", length(fit_outputs), ".", call. = FALSE)
-      }
-      if (has_stochastic_dropout && verbose > 0L) {
-        message("Note: per-batch dropout resampling is not applied on the ",
-                "multi-output training path.")
       }
       # Offsets of each head inside the concatenated label rows, 0-based.
       labels_offs <- c(0, cumsum(head_widths))[seq_len(n_head)]
@@ -3496,7 +3589,9 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         callbacks      = callbacks,
         silent         = (verbose == 0L),
         weight_decay   = model$compilation$weight_decay %||% 0,
-        max_grad_norm   = model$compilation$max_grad_norm
+        max_grad_norm   = model$compilation$max_grad_norm,
+        dropout_masks  = graph_info$dropout_masks,
+        before_epoch   = augment_hook
       )
       train_loss_vec <- history_raw$train_loss
       train_acc_vec  <- history_raw$train_accuracy
@@ -3530,7 +3625,8 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         silent         = (verbose == 0L),
         loss_mask_ne0  = loss_mask_ne0,
         weight_decay   = model$compilation$weight_decay %||% 0,
-        max_grad_norm   = model$compilation$max_grad_norm
+        max_grad_norm   = model$compilation$max_grad_norm,
+        before_epoch   = augment_hook
       )
       train_loss_vec <- history_raw$train_loss
       train_acc_vec  <- history_raw$train_accuracy
@@ -3573,8 +3669,11 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
       cb_state$nepoch <- as.integer(epochs)
 
       epochs_run <- 0L
+      .ggml_cb_attach(cb_state, opt_ctx, .ggml_dataset_state(opt_ctx, dataset))
+      batch_rec <- .ggml_cb_batch_setup(callbacks, cb_state,
+                                        model$compilation$sched, opt_ctx)
       .ggml_cb_train_begin(callbacks, cb_state)
-      for (ep in seq_len(epochs)) {
+      for (ep in .ggml_fit_epochs(epochs)) {
         logs <- list()
         for (cb in callbacks) {
           if (is.function(cb$on_epoch_begin)) cb$on_epoch_begin(ep, logs, cb_state)
@@ -3586,20 +3685,21 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
           ggml_opt_dataset_shuffle(opt_ctx, dataset, idata_split)
         }
 
-        for (dm in graph_info$dropout_masks) {
-          keep_prob <- 1.0 - dm$rate
-          mask_vals <- as.numeric(runif(dm$ne) < keep_prob)
-          ggml_backend_tensor_set_data(dm$mask, mask_vals)
-        }
         # See ggml_fit_opt(): an R-side loop re-syncs the thread count itself.
         .ggml_sched_sync_threads(model$compilation$sched)
         if (verbose > 0L) cat(sprintf("Epoch %d/%d:\n", ep, epochs))
         ggml_opt_result_reset(result_train)
         ggml_opt_result_reset(result_val)
+        # augment first, then the dropout masks: a fixed order of R RNG use.
+        if (!is.null(augment_hook)) augment_hook(ep, idata_split)
+        # Dropout masks: redrawn per training batch, identity for validation.
+        .ggml_cb_batch_reset(batch_rec)
         ggml_opt_epoch(opt_ctx, dataset, result_train, result_val,
                        idata_split = idata_split,
                        callback_train = (verbose > 0L),
-                       callback_eval  = (verbose > 0L))
+                       callback_eval  = (verbose > 0L),
+                       dropout_masks  = graph_info$dropout_masks,
+                       batch_rec      = batch_rec)
         tl <- ggml_opt_result_loss(result_train)
         ta <- ggml_opt_result_accuracy(result_train)
         vl <- ggml_opt_result_loss(result_val)
@@ -3614,16 +3714,21 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         logs$train_accuracy <- train_acc_vec[ep]
         logs$val_loss       <- val_loss_vec[ep]
         logs$val_accuracy   <- val_acc_vec[ep]
+        .ggml_cb_batch_collect(batch_rec, cb_state)
         for (cb in callbacks) {
           if (is.function(cb$on_epoch_end)) cb$on_epoch_end(ep, logs, cb_state)
           if (isTRUE(cb_state$stop)) break
         }
+        .ggml_cb_after_epoch(callbacks, ep, logs, cb_state)
         if (isTRUE(cb_state$stop)) break
       }
+      .ggml_cb_train_end(callbacks, cb_state)
 
-      # Drop the tail of epochs a callback cut short.
-      if (epochs_run < epochs) {
-        keep <- seq_len(epochs_run)
+      # Drop the tail of epochs a callback cut short, and the head a resumed
+      # fit did not run (ggml_fit(resume = ) puts the checkpoint's back).
+      off <- .ggml_fit_resume_epoch()
+      if (epochs_run < epochs || off > 0L) {
+        keep <- seq.int(off + 1L, length.out = max(0L, epochs_run - off))
         train_loss_vec <- train_loss_vec[keep]
         train_acc_vec  <- train_acc_vec[keep]
         val_loss_vec   <- val_loss_vec[keep]
@@ -3653,6 +3758,7 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
 
     graph_info <- nn_build_functional_graph(model, batch_size, training = TRUE,
                                             logits_output = use_ce_loss)
+    .ggml_fit_ctx_push(model, graph_info); on.exit(.ggml_fit_ctx_pop(), add = TRUE)
     fit_output <- if (is.null(trained_output_idx)) {
       graph_info$outputs[[length(graph_info$outputs)]]
     } else {
@@ -3699,180 +3805,60 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
         max_grad_norm = model$compilation$max_grad_norm
       )
     }
-    opt_ctx      <- init_info$opt_ctx
+    opt_ctx <- init_info$opt_ctx
     # One labels tensor per head. For a single head this is ggml_opt_labels().
     labels_tensors <- if (n_head > 1L) {
       lapply(seq_len(n_head), function(i) ggml_opt_labels_i(opt_ctx, i))
     } else {
       list(ggml_opt_labels(opt_ctx))
     }
-    # Width of each head's slice of a label row; a single head owns the row.
-    label_widths <- if (n_head > 1L) head_widths else ne_label
 
-    # Per-head metric matrices, [epochs x n_head], with the same shape and
-    # column names ggml_fit_opt_multi() returns, so the history assembly at the
-    # end of ggml_fit() treats both paths alike.
-    if (n_head > 1L) {
-      head_names <- vapply(loss_spec, function(s) s$name, character(1))
-      new_head_mat <- function() {
-        matrix(NA_real_, nrow = epochs, ncol = n_head,
-               dimnames = list(NULL, head_names))
-      }
-      head_loss_mat     <- new_head_mat()
-      head_acc_mat      <- new_head_mat()
-      val_head_loss_mat <- new_head_mat()
-      val_head_acc_mat  <- new_head_mat()
-    }
+    # Batches come from an index source over the in-memory data; the epoch loop
+    # is shared with the generator path (see R/fit_loop.R). The source is built
+    # here -- after the graph and the optimizer context, before the train-begin
+    # callbacks -- because shuffle_all draws its permutation at construction,
+    # and this is the point in the R RNG stream where it has always been drawn.
+    src <- nn_index_source(
+      x_ggml       = x_ggml,
+      y_ggml       = y_ggml,
+      ne_per_input = ne_per_input,
+      ne_label     = ne_label,
+      labels_offs  = labels_offs,
+      # Width of each head's slice of a label row; a single head owns the row.
+      label_widths = if (n_head > 1L) head_widths else ne_label,
+      n_samples    = n_samples,
+      n_train      = n_train_samples,
+      batch_size   = batch_size,
+      shuffle      = shuffle,
+      shuffle_all  = shuffle_all,
+      augment      = augment,
+      aug_shape    = aug_shape
+    )
 
-    result_train <- ggml_opt_result_init()
-    result_val   <- ggml_opt_result_init()
+    loop <- nn_fit_rloop(
+      sched          = model$compilation$sched,
+      opt_ctx        = opt_ctx,
+      lr_ud          = init_info$lr_ud,
+      src            = src,
+      input_tensors  = graph_info$inputs,
+      labels_tensors = labels_tensors,
+      dropout_masks  = graph_info$dropout_masks,
+      batch_size     = batch_size,
+      epochs         = epochs,
+      callbacks      = callbacks,
+      verbose        = verbose,
+      head_names     = if (n_head > 1L)
+        vapply(loss_spec, function(s) s$name, character(1))
+    )
+    train_loss_vec    <- loop$train_loss
+    train_acc_vec     <- loop$train_accuracy
+    val_loss_vec      <- loop$val_loss
+    val_acc_vec       <- loop$val_accuracy
+    head_loss_mat     <- loop$head_loss
+    head_acc_mat      <- loop$head_accuracy
+    val_head_loss_mat <- loop$val_head_loss
+    val_head_acc_mat  <- loop$val_head_accuracy
 
-    n_batches_train <- n_train_samples %/% batch_size
-    n_batches_val   <- (n_samples - n_train_samples) %/% batch_size
-
-    # Mutable state shared with callbacks -- same contract as ggml_fit_opt().
-    cb_state <- new.env(parent = emptyenv())
-    cb_state$stop   <- FALSE
-    cb_state$lr_ud  <- init_info$lr_ud
-    cb_state$nepoch <- as.integer(epochs)
-
-    # There is no ggml_opt_dataset on this path, so shuffling is a permutation
-    # of 0-based sample indices. Same contract as ggml_fit_opt(): permute
-    # everything once before the split, then only the training portion each
-    # epoch, leaving the validation samples fixed.
-    perm <- seq_len(n_samples) - 1L
-    if (shuffle_all) perm <- sample(perm)
-
-    epochs_run <- 0L
-    .ggml_cb_train_begin(callbacks, cb_state)
-    for (ep in seq_len(epochs)) {
-      logs <- list()
-      for (cb in callbacks) {
-        if (is.function(cb$on_epoch_begin)) cb$on_epoch_begin(ep, logs, cb_state)
-        if (isTRUE(cb_state$stop)) break
-      }
-      if (isTRUE(cb_state$stop)) break
-
-      # Reshuffle the training portion only; perm[1:n_train_samples] are the
-      # training samples, the tail stays put so validation is comparable
-      # across epochs.
-      if (shuffle && n_train_samples > 1L && n_train_samples < n_samples) {
-        perm[seq_len(n_train_samples)] <- sample(perm[seq_len(n_train_samples)])
-      } else if (shuffle && n_train_samples == n_samples && n_samples > 1L) {
-        perm <- sample(perm)
-      }
-
-      # Regenerate dropout masks
-      for (dm in graph_info$dropout_masks) {
-        keep_prob <- 1.0 - dm$rate
-        mask_vals <- as.numeric(runif(dm$ne) < keep_prob)
-        ggml_backend_tensor_set_data(dm$mask, mask_vals)
-      }
-
-      # See ggml_fit_opt(): an R-side loop re-syncs the thread count itself.
-      .ggml_sched_sync_threads(model$compilation$sched)
-
-      if (verbose > 0L) cat(sprintf("Epoch %d/%d:\n", ep, epochs))
-
-      ggml_opt_result_reset(result_train)
-      ggml_opt_result_reset(result_val)
-
-      # Training batches
-      for (ib in seq_len(n_batches_train)) {
-        idx <- perm[(ib - 1L) * batch_size + seq_len(batch_size)]
-        nn_fill_inputs_idx(x_ggml, ne_per_input, graph_info$inputs, idx)
-        nn_fill_labels_idx(y_ggml, ne_label, labels_tensors,
-                           labels_offs, label_widths, idx)
-
-        ggml_opt_alloc(opt_ctx, backward = TRUE)
-        ggml_opt_eval(opt_ctx, result_train)
-      }
-
-      # Validation batches (forward only)
-      if (n_batches_val > 0L) {
-        for (ib in seq_len(n_batches_val)) {
-          idx <- perm[n_train_samples + (ib - 1L) * batch_size + seq_len(batch_size)]
-          nn_fill_inputs_idx(x_ggml, ne_per_input, graph_info$inputs, idx)
-          nn_fill_labels_idx(y_ggml, ne_label, labels_tensors,
-                             labels_offs, label_widths, idx)
-
-          ggml_opt_alloc(opt_ctx, backward = FALSE)
-          ggml_opt_eval(opt_ctx, result_val)
-        }
-      }
-
-      tl <- ggml_opt_result_loss(result_train)
-      ta <- ggml_opt_result_accuracy(result_train)
-      vl <- ggml_opt_result_loss(result_val)
-      va <- ggml_opt_result_accuracy(result_val)
-
-      train_loss_vec[ep] <- tl[["loss"]]
-      train_acc_vec[ep]  <- ta[["accuracy"]]
-      val_loss_vec[ep]   <- if (validation_split > 0 && n_batches_val > 0L) vl[["loss"]]     else NA_real_
-      val_acc_vec[ep]    <- if (validation_split > 0 && n_batches_val > 0L) va[["accuracy"]] else NA_real_
-
-      if (verbose > 0L) {
-        cat(sprintf("  train_loss=%.4f  train_acc=%.4f",
-                    train_loss_vec[ep], train_acc_vec[ep]))
-        if (!is.na(val_loss_vec[ep]))
-          cat(sprintf("  val_loss=%.4f  val_acc=%.4f",
-                      val_loss_vec[ep], val_acc_vec[ep]))
-        cat("\n")
-      }
-      epochs_run <- ep
-
-      logs$train_loss     <- train_loss_vec[ep]
-      logs$train_accuracy <- train_acc_vec[ep]
-      logs$val_loss       <- val_loss_vec[ep]
-      logs$val_accuracy   <- val_acc_vec[ep]
-
-      # Per-head metrics, same keys and semantics as ggml_fit_opt_multi():
-      # both phases carry an explicit prefix so a head named "val_x" cannot
-      # collide with another head's validation key. A result only holds heads
-      # once an epoch has accumulated into it, so its own head count decides
-      # what can be read rather than n_head.
-      if (n_head > 1L) {
-        n_res_train <- ggml_opt_result_n_loss(result_train)
-        n_res_val   <- if (n_batches_val > 0L) ggml_opt_result_n_loss(result_val) else 0L
-        for (i in seq_len(n_head)) {
-          nm <- head_names[i]
-          if (i <= n_res_train) {
-            head_loss_mat[ep, i] <- ggml_opt_result_loss_i(result_train, i)[["loss"]]
-            head_acc_mat[ep, i]  <- ggml_opt_result_accuracy_i(result_train, i)[["accuracy"]]
-          }
-          # unname(): the matrices carry the head names as column names, which a
-          # scalar subset would drag into `logs` -- callbacks compare these
-          # against plain numbers, so they must stay bare.
-          logs[[paste0("train_", nm, "_loss")]]     <- unname(head_loss_mat[ep, i])
-          logs[[paste0("train_", nm, "_accuracy")]] <- unname(head_acc_mat[ep, i])
-
-          if (i <= n_res_val) {
-            val_head_loss_mat[ep, i] <- ggml_opt_result_loss_i(result_val, i)[["loss"]]
-            val_head_acc_mat[ep, i]  <- ggml_opt_result_accuracy_i(result_val, i)[["accuracy"]]
-          }
-          logs[[paste0("val_", nm, "_loss")]]     <- unname(val_head_loss_mat[ep, i])
-          logs[[paste0("val_", nm, "_accuracy")]] <- unname(val_head_acc_mat[ep, i])
-        }
-      }
-
-      for (cb in callbacks) {
-        if (is.function(cb$on_epoch_end)) cb$on_epoch_end(ep, logs, cb_state)
-        if (isTRUE(cb_state$stop)) break
-      }
-      if (isTRUE(cb_state$stop)) break
-    }
-
-    # Drop the tail of epochs a callback cut short.
-    if (epochs_run < epochs) {
-      keep <- seq_len(epochs_run)
-      train_loss_vec <- train_loss_vec[keep]
-      train_acc_vec  <- train_acc_vec[keep]
-      val_loss_vec   <- val_loss_vec[keep]
-      val_acc_vec    <- val_acc_vec[keep]
-    }
-
-    ggml_opt_result_free(result_train)
-    ggml_opt_result_free(result_val)
     ggml_opt_free(opt_ctx)
 
     model <- nn_store_trained_weights(model, graph_info)
@@ -3887,51 +3873,12 @@ ggml_fit.ggml_functional_model <- function(model, x, y,
 
   # Length of the metric vectors, not `epochs`: a callback may have stopped
   # training early, in which case every branch above truncated them.
-  hist_list <- list(
-    train_loss     = train_loss_vec,
-    train_accuracy = train_acc_vec,
-    val_loss       = val_loss_vec,
-    val_accuracy   = val_acc_vec,
-    epochs         = seq_along(train_loss_vec)
-  )
-  # Several trained heads: no aggregate accuracy (as in Keras). It used to be
-  # head 0's accuracy under the model-wide name; the per-head
-  # train_<output>_accuracy columns below are the real metrics.
-  if (n_head > 1L) {
-    hist_list$train_accuracy <- NULL
-    hist_list$val_accuracy   <- NULL
-  }
-
-  # Per-head metrics, named after the output layers ("train_<output>_loss",
-  # "val_<output>_loss"), so it is visible which head is not learning -- the
-  # aggregate train_loss can fall while one head stalls. These are the same
-  # keys the callbacks see in `logs`, so a monitor= naming one of them matches
-  # a column here. Both phases are prefixed, so an output named "val_x" cannot
-  # collide with another output's validation column.
-  if (n_head > 1L && !is.null(head_loss_mat)) {
-    n_ep <- length(train_loss_vec)
-    # A column is reported only if it holds something: accuracy exists for
-    # cross-entropy heads only, and the validation columns are all-NA without a
-    # validation split.
-    # unname(): the matrices carry the head names as column names, and a
-    # single-epoch subset would keep one as the vector's name -- so the columns
-    # would be named for epochs = 1 and bare otherwise.
-    put_col <- function(key, mat, i) {
-      if (is.null(mat)) return(invisible(NULL))
-      col <- unname(mat[seq_len(n_ep), i])
-      if (all(is.na(col))) return(invisible(NULL))
-      hist_list[[key]] <<- col
-    }
-    for (i in seq_len(n_head)) {
-      nm <- loss_spec[[i]]$name
-      hist_list[[paste0("train_", nm, "_loss")]] <- unname(head_loss_mat[seq_len(n_ep), i])
-      put_col(paste0("train_", nm, "_accuracy"),   head_acc_mat,      i)
-      put_col(paste0("val_", nm, "_loss"),         val_head_loss_mat, i)
-      put_col(paste0("val_", nm, "_accuracy"),     val_head_acc_mat,  i)
-    }
-  }
-
-  model$history <- structure(hist_list, class = "ggml_history")
+  model$history <- nn_fit_history(
+    train_loss_vec, train_acc_vec, val_loss_vec, val_acc_vec,
+    head_names = if (n_head > 1L && !is.null(head_loss_mat))
+      vapply(loss_spec, function(s) s$name, character(1)),
+    head_loss_mat, head_acc_mat, val_head_loss_mat, val_head_acc_mat,
+    drop_accuracy = n_head > 1L)
 
   invisible(model)
 }
@@ -4148,7 +4095,9 @@ ggml_predict.ggml_functional_model <- function(model, x, batch_size = 32L,
   if (n_outputs == 1L) {
     return(all_preds_list[[1L]][seq_len(n_samples_orig), , drop = FALSE])
   } else {
-    return(lapply(all_preds_list, function(m) m[seq_len(n_samples_orig), , drop = FALSE]))
+    preds <- lapply(all_preds_list, function(m) m[seq_len(n_samples_orig), , drop = FALSE])
+    names(preds) <- nn_output_names(model)   # one entry per head, by output name
+    return(preds)
   }
 }
 

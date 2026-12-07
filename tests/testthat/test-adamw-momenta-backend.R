@@ -79,6 +79,9 @@ adamw_train <- function(use_gpu, optimizer, nepoch, d) {
     if (use_gpu) ggml_backend_free(backend)
   })
 
+  # The dataset shuffle is seeded from R's RNG at its first use, so both
+  # backends need the same seed here to see the batches in the same order.
+  set.seed(1L)
   ggml_fit_opt(sched, ctx, x_in, out, dataset,
                loss_type = ggml_opt_loss_type_mse(),
                optimizer = optimizer,

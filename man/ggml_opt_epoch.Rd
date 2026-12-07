@@ -11,7 +11,9 @@ ggml_opt_epoch(
   result_eval = NULL,
   idata_split,
   callback_train = TRUE,
-  callback_eval = TRUE
+  callback_eval = TRUE,
+  dropout_masks = NULL,
+  batch_rec = NULL
 )
 }
 \arguments{
@@ -30,6 +32,15 @@ or a function(train, ibatch, ibatch_max, t_start_us, result)}
 
 \item{callback_eval}{Callback for evaluation: TRUE for progress bar, FALSE for none,
 or a function(train, ibatch, ibatch_max, t_start_us, result)}
+
+\item{dropout_masks}{Stochastic dropout masks of the graph, as the model
+builders return them (\code{graph_info$dropout_masks}), or \code{NULL}.
+They are redrawn before every training batch and set to the identity for
+the evaluation part.}
+
+\item{batch_rec}{Per-batch statistics recorder, or \code{NULL} (default).
+Set by the \code{ggml_fit()} loops when a callback asks for batch
+statistics (\code{\link{ggml_callback_cost_tracker}}); not for direct use.}
 }
 \value{
 NULL invisibly
