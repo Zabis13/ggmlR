@@ -104,7 +104,14 @@ static struct ggml_tensor * r_opt_custom_build(struct ggml_context * ctx,
     struct ggml_tensor * loss = NULL;
     if (err) {
         ext->failed_head = (int) head;
-        snprintf(ext->err, sizeof(ext->err), "%s", R_curErrorBuf());
+        // geterrmessage() via eval: R_curErrorBuf() is not part of the API.
+        int  err2 = 0;
+        SEXP gcall = PROTECT(lang1(install("geterrmessage")));
+        SEXP msg   = PROTECT(R_tryEvalSilent(gcall, R_BaseEnv, &err2));
+        const char * s = (!err2 && TYPEOF(msg) == STRSXP && XLENGTH(msg) > 0)
+                         ? CHAR(STRING_ELT(msg, 0)) : "unknown error";
+        snprintf(ext->err, sizeof(ext->err), "%s", s);
+        UNPROTECT(2);
     } else if (TYPEOF(res) != EXTPTRSXP || R_ExternalPtrAddr(res) == NULL) {
         ext->failed_head = (int) head;
         snprintf(ext->err, sizeof(ext->err), "%s",
