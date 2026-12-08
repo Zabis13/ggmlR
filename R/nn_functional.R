@@ -3215,6 +3215,10 @@ nn_bn_calibrate_functional <- function(model, x) {
 #'   same rules as for sequential models (see \code{class_weight} and
 #'   \code{sample_weight} above). Functional models: one trained output only;
 #'   weighted \code{mean_squared_error} needs a single-input model.
+#' @param augment Image models only: a \code{function(x)} applied to the
+#'   training images once per epoch, e.g. from \code{\link{ggml_augmenter}}.
+#'   Same rules as for sequential models (see \code{augment} above); with
+#'   several inputs only the first is augmented.
 #' @param generator Functional models: a function of no arguments yielding one
 #'   batch, or \code{NULL} when exhausted, instead of \code{x}/\code{y}. A batch
 #'   is \code{list(inputs = list(x1, x2, ...), labels = list(y1, y2, ...))} or,

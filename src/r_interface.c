@@ -566,6 +566,22 @@ SEXP R_ggml_time_us(void) {
     return ScalarReal((double) us);
 }
 
+// Live heap bytes (glibc mallinfo2: in-use arena + mmapped blocks), for leak
+// tests: unlike RSS it does not count memory the allocator keeps after free,
+// so a leak-free loop gives exactly 0 growth. NA where mallinfo2 is missing.
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+SEXP R_ggmlr_heap_live_bytes(void) {
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+    struct mallinfo2 mi = mallinfo2();
+    return ScalarReal((double) mi.uordblks + (double) mi.hblkhd);
+#endif
+#endif
+    return ScalarReal(NA_REAL);
+}
+
 
 // CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) of a raw vector, returned as
 // a double in [0, 2^32). Used by ggml_serialize_model() to detect corruption --
@@ -1474,6 +1490,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"R_ggml_time_init",     (DL_FUNC) &R_ggml_time_init,     0},
     {"R_ggml_time_ms",       (DL_FUNC) &R_ggml_time_ms,       0},
     {"R_ggml_time_us",       (DL_FUNC) &R_ggml_time_us,       0},
+    {"R_ggmlr_heap_live_bytes", (DL_FUNC) &R_ggmlr_heap_live_bytes, 0},
     {"R_ggml_cycles",        (DL_FUNC) &R_ggml_cycles,        0},
     {"R_ggml_cycles_per_ms", (DL_FUNC) &R_ggml_cycles_per_ms, 0},
 

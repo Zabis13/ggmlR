@@ -278,11 +278,12 @@ test_that("loss_ext values are validated in R before the context exists", {
 })
 
 test_that("failed inits free what they created: no memory growth over many failures", {
-  skip_if_not(file.exists("/proc/self/status"), "needs /proc/self/status")
-  rss_kb <- function() {
-    l <- grep("^VmRSS:", readLines("/proc/self/status"), value = TRUE)
-    as.numeric(gsub("[^0-9]", "", l))
-  }
+  # Live heap bytes (glibc mallinfo2), not RSS: RSS also counts what the
+  # allocator keeps after free -- a failed init allocates large blocks before
+  # it fails, glibc retains them, and RSS grew 15-29 MB over 150 failures with
+  # no leak at all (live bytes: exactly 0 per iteration). NA off glibc.
+  live <- function() .Call("R_ggmlr_heap_live_bytes", PACKAGE = "ggmlR")
+  skip_if(is.na(live()), "needs glibc mallinfo2")
   d <- le_data(16L)
   fail_once <- function(k) {
     ext <- switch(k %% 3L + 1L,
@@ -294,27 +295,32 @@ test_that("failed inits free what they created: no memory growth over many failu
              error = function(e) NULL)
   }
   # Control: the same harness (model, scheduler, compute context, all freed)
-  # without any init. RSS is not a leak detector on its own -- after freeing
-  # large blocks glibc raises its mmap threshold and keeps memory in the heap,
-  # so the harness itself grows (~80 KB/iteration measured on Linux). Only the
-  # growth beyond the control counts.
+  # without any init. Every call is bracketed by a full gc(), so R garbage and
+  # finalizers do not count; after warm-up both give 0 bytes per iteration.
   harness_once <- function() {
     m  <- le_model()
     gi <- ggmlR:::nn_build_graph(m, 16L, training = TRUE)
     ggml_free(gi$ctx_compute); le_cleanup(m)
   }
-  grow <- function(f, n) {
-    for (k in 1:15) f(k)                            # warm up allocator / caches
-    gc(); before <- rss_kb()
-    for (k in seq_len(n)) f(k)
-    gc(); rss_kb() - before
+  grow <- function(f) {
+    gc(full = TRUE); b <- live()
+    f()
+    gc(full = TRUE); live() - b
   }
   ggml_set_n_threads(2L)
-  g_ctrl <- grow(function(k) harness_once(), 150L)
-  g_fail <- grow(fail_once, 150L)
-  # A leak of even the opt context's static/custom contexts would be several
-  # hundred KB per failure (> 30 MB over 150).
-  expect_lt(g_fail - g_ctrl, 8 * 1024,
-            label = sprintf("RSS growth of 150 failed inits beyond the control (%.0f KB vs %.0f KB)",
-                            g_fail, g_ctrl))
+  for (k in 1:15) { harness_once(); fail_once(k) }  # warm up one-time caches
+  g_ctrl <- numeric(90L); g_fail <- numeric(90L)
+  for (k in seq_len(90L)) {                         # 30 of each failure kind
+    g_ctrl[k] <- grow(harness_once)
+    g_fail[k] <- grow(function() fail_once(k))
+  }
+  # A leak shows up as growth in (nearly) every failed init, so the median
+  # catches it; a one-off release of memory left over from earlier test files
+  # (seen: -19.7 MB in a single control iteration of the full suite) lands in
+  # one iteration and does not move the median. Leaking even one small struct
+  # (~100 bytes) per failure lifts the median above zero; the opt contexts
+  # themselves would be hundreds of KB.
+  expect_lte(median(g_fail), 64,
+             label = sprintf("median live heap growth per failed init (%.0f bytes; sums: failed %.0f, control %.0f)",
+                             median(g_fail), sum(g_fail), sum(g_ctrl)))
 })

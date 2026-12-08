@@ -262,6 +262,34 @@ struct ggml_tensor * ggml_opt_dataset_weights(ggml_opt_dataset_t dataset, int64_
     return dataset->weights;
 }
 
+// ggmlR DIVERGENCE: upstream uploads a batch one shard at a time, one
+// ggml_backend_tensor_set per shard. On a host buffer that is a memcpy; on a
+// GPU backend every call is a separate synchronous transfer (~30 us on Vulkan),
+// which made ggml_fit() steps cost ~60 us per sample whatever the model size
+// (batch 1024: 60 ms on Vulkan vs 0.4 ms on the CPU). For a device buffer the
+// shards are gathered into a host staging buffer and uploaded in one call;
+// host buffers keep the per-shard copy, which is already a plain memcpy.
+// dst receives n shards of nbs bytes each: shard i is base + perm[i]*nbs.
+static void ggml_opt_dataset_set_shards(struct ggml_tensor * dst, const char * base, size_t nbs,
+                                        const int64_t * perm, int64_t n) {
+    const ggml_backend_buffer_t buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (buf == nullptr || ggml_backend_buffer_is_host(buf)) {
+        for (int64_t i = 0; i < n; ++i) {
+            ggml_backend_tensor_set(dst, base + perm[i]*nbs, size_t(i)*nbs, nbs);
+        }
+        return;
+    }
+    // Reused across batches: a fresh allocation of a large batch would be an
+    // mmap + page faults on every call. ggml_backend_tensor_set is synchronous,
+    // so the buffer is free again when it returns.
+    static thread_local std::vector<char> staging;
+    staging.resize(size_t(n)*nbs);
+    for (int64_t i = 0; i < n; ++i) {
+        memcpy(staging.data() + size_t(i)*nbs, base + perm[i]*nbs, nbs);
+    }
+    ggml_backend_tensor_set(dst, staging.data(), 0, size_t(n)*nbs);
+}
+
 void ggml_opt_dataset_get_batch_weights(ggml_opt_dataset_t dataset, struct ggml_tensor * weights_batch, int64_t ibatch) {
     GGML_ASSERT(weights_batch && ggml_is_contiguous(weights_batch));
     GGML_ASSERT(dataset->weights && "ggml_opt_dataset_weights() must be called first");
@@ -277,11 +305,10 @@ void ggml_opt_dataset_get_batch_weights(ggml_opt_dataset_t dataset, struct ggml_
 
     GGML_ASSERT((ibatch + 1)*shards_per_batch <= int64_t(dataset->permutation.size()));
 
-    for (int64_t ishard_batch = 0; ishard_batch < shards_per_batch; ++ishard_batch) {
-        const int64_t ishard = dataset->permutation[ibatch*shards_per_batch + ishard_batch];
-        const char * ptr_weights = (const char *) dataset->weights->data + ishard*dataset->nbs_weights;
-        ggml_backend_tensor_set(weights_batch, ptr_weights, ishard_batch*dataset->nbs_weights, dataset->nbs_weights);
-    }
+    ggml_opt_dataset_set_shards(weights_batch, (const char *) dataset->weights->data,
+                                dataset->nbs_weights,
+                                dataset->permutation.data() + ibatch*shards_per_batch,
+                                shards_per_batch);
 }
 
 int64_t ggml_opt_dataset_ndata(ggml_opt_dataset_t dataset) {
@@ -405,18 +432,12 @@ void ggml_opt_dataset_get_batch(ggml_opt_dataset_t dataset, struct ggml_tensor *
 
     GGML_ASSERT((ibatch + 1)*shards_per_batch <= int64_t(dataset->permutation.size()));
 
-    for (int64_t ishard_batch = 0; ishard_batch < shards_per_batch; ++ishard_batch) {
-        const int64_t ishard = dataset->permutation[ibatch*shards_per_batch + ishard_batch];
-
-        const char * ptr_data = (const char *) dataset->data->data + ishard*dataset->nbs_data;
-        ggml_backend_tensor_set(data_batch, ptr_data, ishard_batch*dataset->nbs_data, dataset->nbs_data);
-
-        if (!labels_batch) {
-            continue;
-        }
-
-        const char * ptr_labels = (const char *) dataset->labels->data + ishard*dataset->nbs_labels;
-        ggml_backend_tensor_set(labels_batch, ptr_labels, ishard_batch*dataset->nbs_labels, dataset->nbs_labels);
+    const int64_t * perm = dataset->permutation.data() + ibatch*shards_per_batch;
+    ggml_opt_dataset_set_shards(data_batch, (const char *) dataset->data->data,
+                                dataset->nbs_data, perm, shards_per_batch);
+    if (labels_batch) {
+        ggml_opt_dataset_set_shards(labels_batch, (const char *) dataset->labels->data,
+                                    dataset->nbs_labels, perm, shards_per_batch);
     }
 }
 
@@ -456,43 +477,39 @@ void ggml_opt_dataset_get_batch_head(
     const size_t nb_row_all   = ne_label_all *nb_label; // one full label row (all heads)
     const size_t nb_row_head  = ne_label_head*nb_label; // this head's slice of a row
 
-    // A head's slice is strided inside the concatenated label rows, so it cannot
-    // be handed to the backend as one range. Rather than issuing one
-    // ggml_backend_tensor_set per datapoint -- which on a GPU backend is a
-    // separate transfer each -- the shard is gathered into a contiguous host
-    // buffer and uploaded in a single call. The whole-row case (one head owning
-    // the entire label row) needs no gathering at all.
-    const bool slice_is_whole_row = (labels_off == 0 && ne_label_head == ne_label_all);
-    std::vector<char> staging;
-    if (!slice_is_whole_row) {
-        staging.resize(size_t(dataset->ndata_shard) * nb_row_head);
+    const int64_t * perm = dataset->permutation.data() + ibatch*shards_per_batch;
+    if (data_batch) {
+        ggml_opt_dataset_set_shards(data_batch, (const char *) dataset->data->data,
+                                    dataset->nbs_data, perm, shards_per_batch);
     }
 
+    // The whole-row case (one head owning the entire label row) is a plain
+    // shard copy.
+    const size_t nb_shard_all = size_t(dataset->ndata_shard) * nb_row_all;
+    if (labels_off == 0 && ne_label_head == ne_label_all) {
+        ggml_opt_dataset_set_shards(labels_batch, (const char *) dataset->labels->data,
+                                    nb_shard_all, perm, shards_per_batch);
+        return;
+    }
+
+    // A head's slice is strided inside the concatenated label rows, so it cannot
+    // be handed to the backend as one range: the slices of the whole batch are
+    // gathered into a contiguous host buffer and uploaded in a single call (one
+    // ggml_backend_tensor_set per datapoint or per shard would be a separate
+    // transfer each on a GPU backend).
+    const size_t nb_shard_head = size_t(dataset->ndata_shard) * nb_row_head;
+    std::vector<char> staging(size_t(shards_per_batch) * nb_shard_head);
     for (int64_t ishard_batch = 0; ishard_batch < shards_per_batch; ++ishard_batch) {
-        const int64_t ishard = dataset->permutation[ibatch*shards_per_batch + ishard_batch];
-
-        if (data_batch) {
-            const char * ptr_data = (const char *) dataset->data->data + ishard*dataset->nbs_data;
-            ggml_backend_tensor_set(data_batch, ptr_data, ishard_batch*dataset->nbs_data, dataset->nbs_data);
-        }
-
         const char * ptr_shard = (const char *) dataset->labels->data
-            + ishard*dataset->ndata_shard*nb_row_all + labels_off*nb_label;
-        const size_t off_dst = size_t(ishard_batch) * dataset->ndata_shard * nb_row_head;
-
-        if (slice_is_whole_row) {
-            ggml_backend_tensor_set(labels_batch, ptr_shard, off_dst,
-                size_t(dataset->ndata_shard) * nb_row_head);
-            continue;
-        }
-
+            + perm[ishard_batch]*nb_shard_all + labels_off*nb_label;
+        char * dst = staging.data() + size_t(ishard_batch)*nb_shard_head;
         for (int64_t idata_shard = 0; idata_shard < dataset->ndata_shard; ++idata_shard) {
-            memcpy(staging.data() + size_t(idata_shard)*nb_row_head,
+            memcpy(dst + size_t(idata_shard)*nb_row_head,
                    ptr_shard + size_t(idata_shard)*nb_row_all,
                    nb_row_head);
         }
-        ggml_backend_tensor_set(labels_batch, staging.data(), off_dst, staging.size());
     }
+    ggml_backend_tensor_set(labels_batch, staging.data(), 0, staging.size());
 }
 
 void ggml_opt_dataset_get_batch_host(ggml_opt_dataset_t dataset, void * data_batch, size_t nb_data_batch, void * labels_batch, int64_t ibatch) {
