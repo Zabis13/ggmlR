@@ -1,0 +1,129 @@
+---
+title: "Serving and Versioning Models: plumber and vetiver"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{14. Serving and Versioning Models: plumber and vetiver}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+# Executed locally (NOT_CRAN=true); skipped on CRAN to avoid the
+# "CPU time > elapsed" vignette NOTE from the CPU fallback.
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment  = "#>",
+  eval     = identical(Sys.getenv("NOT_CRAN"), "true") &&
+             requireNamespace("plumber", quietly = TRUE) &&
+             requireNamespace("vetiver", quietly = TRUE) &&
+             requireNamespace("bundle", quietly = TRUE) &&
+             requireNamespace("pins", quietly = TRUE) &&
+             requireNamespace("jsonlite", quietly = TRUE)
+)
+```
+
+A trained ggmlR model can be served over HTTP and versioned on a `pins` board.
+Both routes go through `ggml_serialize_model()`: the stored bytes have a CRC, are
+the same on every platform, and **loading them never runs code** by default.
+`plumber`, `vetiver`, `bundle` and `pins` are in `Suggests`.
+
+```{r}
+library(ggmlR)
+set.seed(1)
+x <- as.matrix(iris[, 1:4])
+y <- model.matrix(~ Species - 1, iris)
+
+model <- ggml_model_sequential() |>
+  ggml_layer_dense(16L, activation = "relu", input_shape = 4L) |>
+  ggml_layer_dense(3L,  activation = "softmax") |>
+  ggml_compile(optimizer = "adam", loss = "categorical_crossentropy",
+               backend = "cpu")
+model <- ggml_fit(model, x, y, epochs = 30L, batch_size = 32L, verbose = 0L)
+```
+
+## 1. A plumber API: `ggml_plumber_api()`
+
+`ggml_plumber_api()` builds a `plumber` router around a compiled model. The model
+is loaded once, when the router is built, and every request is checked before it
+reaches the model. `model` may also be a raw vector from
+`ggml_serialize_model()` or a path to a file holding such bytes -- the usual
+case on a server, where `backend` picks the device.
+
+```{r}
+api <- ggml_plumber_api(model, max_rows = 1000L)
+```
+
+| Endpoint | Purpose |
+|----------|---------|
+| `POST /predict` | Body `{"x": [[...], [...]]}`, one array per observation; answer `{"pred": [[...], ...]}` |
+| `GET /health` | 200 when the model is loaded and compiled, 503 otherwise |
+| `GET /metadata` | Input names, shapes and dtypes, output names, ggmlR version, weight type |
+
+A multi-dimensional input is sent one sample per row in R (column-major) order,
+`as.vector(x[i, , , ])`. A functional model with several inputs takes
+`{"x": {"<input name>": [[...]], ...}}`. Invalid requests get 400 with
+`{"error": "..."}`, an oversized body 413; 500 means the model itself failed.
+`max_rows` and `max_body_bytes` set the limits.
+
+Start the server with `plumber::pr_run()`:
+
+```{r eval=FALSE}
+plumber::pr_run(api, host = "127.0.0.1", port = 8000)
+# curl -X POST -H "Content-Type: application/json" \
+#      -d '{"x": [[5.1, 3.5, 1.4, 0.2]]}' http://127.0.0.1:8000/predict
+```
+
+The router has **no authentication and no TLS**: run it behind a reverse proxy
+(nginx, Caddy, Posit Connect) and bind to `127.0.0.1` unless the network is
+trusted. An R process serves one request at a time; scale with several
+processes behind the proxy (each holds its own copy of the model, in VRAM on a
+GPU). Load models only from sources you trust: a path that is not a
+`ggml_serialize_model()` file, or a model with custom layers, needs
+`trusted = TRUE`, which can run code.
+
+## 2. Versioning with vetiver and pins: `ggml_vetiver_model()`
+
+`ggml_vetiver_model()` wraps a model as a `vetiver_model`. For a classifier,
+`class_levels` gives the labels in the order of the model's output columns, and
+the answer is a `.pred_class` factor (or `.pred_<level>` with
+`vetiver_api(..., type = "prob")`). `prototype_data` names the request columns.
+
+```{r}
+v <- ggml_vetiver_model(model, "iris_mlp",
+                        class_levels   = levels(iris$Species),
+                        prototype_data = iris[0, 1:4])
+
+board <- pins::board_temp()
+vetiver::vetiver_pin_write(board, v)
+v2 <- vetiver::vetiver_pin_read(board, "iris_mlp")
+class(v2)
+```
+
+The model is stored with `bundle::bundle()`, which holds the bytes of
+`ggml_serialize_model()`; `bundle::unbundle()` restores a compiled model. The
+backend comes from `getOption("ggmlR.bundle_backend", "auto")`, so a model
+trained on a GPU loads on a CPU-only server.
+
+```{r}
+options(ggmlR.bundle_backend = "cpu")
+restored <- bundle::unbundle(v2$model)
+all.equal(ggml_predict(restored, x), ggml_predict(model, x))
+```
+
+Serve the pinned model with `vetiver::vetiver_api(plumber::pr(), v2)` and
+`plumber::pr_run()`. By default the request columns are `x1..xN` (several inputs:
+`<input>_x1..<input>_xN`), element `j` of one sample **in R column-major
+order**; a wrong order does not fail, it gives wrong predictions. Pass
+`prototype_data` to use your own column names.
+
+Two cautions: a model with custom layers is refused with the layer named, unless
+`bundle(model, allow_code = TRUE)`; and `pins` reads a pin with `readRDS()`, so
+read pins only from boards you trust.
+
+## 3. Which to use
+
+| | `ggml_plumber_api()` | `ggml_vetiver_model()` |
+|---|---|---|
+| Request format | JSON arrays, one per row | Data frame, one column per value |
+| Fits | Images, sequences, several inputs | Tabular models |
+| Versioning | Yours (file / bytes) | pins board |

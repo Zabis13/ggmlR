@@ -106,6 +106,19 @@ spec_custom <- mlp(
   set_mode("classification")
 ```
 
+A single `hidden_units` number is the width of each hidden layer, and the engine
+argument `n_layers` says how many of them there are, so depth can be tuned
+separately from width. A vector in `hidden_units` (or `hidden_layers` in
+`set_engine()`) gives the layer widths directly and wins over `n_layers`;
+`n_layers = 0` is a linear (logistic / multinomial) model.
+
+```{r}
+# three hidden layers of 32 units each
+spec_deep <- mlp(hidden_units = 32L, epochs = 30L) |>
+  set_engine("ggml", n_layers = 3L) |>
+  set_mode("classification")
+```
+
 ---
 
 ## 4. Resampling with rsample
@@ -206,7 +219,7 @@ spec <- mlp(
   epochs       = tune(),
   dropout      = tune()
 ) |>
-  set_engine("ggml") |>
+  set_engine("ggml", n_layers = tune()) |>
   set_mode("classification")
 
 wf <- workflow() |>
@@ -217,6 +230,7 @@ grid <- grid_regular(
   hidden_units(range = c(16L, 128L)),
   epochs(range = c(10L, 50L)),
   dropout(range = c(0, 0.4)),
+  ggml_n_layers(range = c(1L, 3L)),
   levels = 3L
 )
 
@@ -224,6 +238,10 @@ folds <- vfold_cv(iris, v = 3L)
 results <- tune_grid(wf, resamples = folds, grid = grid)
 show_best(results, metric = "accuracy")
 ```
+
+`ggml_n_layers()` is the `dials` parameter for the `n_layers` engine argument
+(default range 1 to 4), so `tune()` on it is picked up by `extract_parameter_set_dials()`
+without extra setup.
 
 ---
 

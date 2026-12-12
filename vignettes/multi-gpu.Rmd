@@ -307,6 +307,35 @@ Y <- ggml_pp_dp_forward(make_stages, x, replicas = list(c(0L, 1L), c(2L, 3L)),
                         out_ncol = M)
 ```
 
+The same hybrid works for a whole graph (section 4's meta backend) instead of
+one matrix. `ggml_tp_dp_forward_graph()` is the stateless form: every call builds
+a meta backend per replica and uploads the weights again. For repeated calls
+(serving) use the persistent form: `ggml_tp_dp_create()` builds each replica's
+meta backend and uploads its weights once, `ggml_tp_dp_run()` only uploads the
+input and computes, `ggml_tp_dp_set_weights()` replaces the weights in every
+replica, and `ggml_tp_dp_free()` releases the device memory.
+
+```{r eval=FALSE}
+h <- ggml_tp_dp_create(
+  weights  = list(w1 = W1, w2 = W2),
+  forward  = function(ctx, input, w)
+    ggml_mul_mat(ctx, w$w2, ggml_relu(ctx, ggml_mul_mat(ctx, w$w1, input))),
+  replicas = list(c(0L, 1L), c(2L, 3L)),
+  split    = list(w1 = "rows", w2 = "cols"))
+
+Y <- ggml_tp_dp_run(h, X)   # the batch (last dim of X) is split across replicas
+ggml_tp_dp_free(h)
+```
+
+The graph for a given shard width is built the first time that width is seen
+and cached (`max_widths`, default 4, bounds the activation memory), so a new
+batch size costs a graph build, not a weight upload. `forward` must treat batch
+columns independently (no batch norm or softmax across the batch), since each
+replica sees only its shard. Every replica holds a full set of weights (split
+within its group), so device memory grows with the number of replicas. Free the
+handle explicitly; a finalizer does it at garbage collection, but on a GPU it is
+better not to wait.
+
 For multi-GPU *training* rather than inference, use `dp_train()` —
 see `vignette("data-parallel-training")`.
 

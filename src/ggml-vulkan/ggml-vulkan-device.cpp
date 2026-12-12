@@ -1248,6 +1248,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_nms;
     vk_pipeline pipeline_knn_tiled;
     vk_pipeline pipeline_matmul_f64;
+    vk_pipeline pipeline_reduce_f64;
     vk_pipeline pipeline_sparse_lognorm;
 
     vk_pipeline pipeline_fill_f32;
@@ -2269,6 +2270,8 @@ static_assert(sizeof(vk_op_knn_tiled_push_constants) <= 256, "sizeof(vk_op_knn_t
 
 // FP64 matmul push constants (PoC). Must match the `parameter` block in
 // vulkan-shaders/matmul_f64.comp exactly (three uints: M, N, K).
+struct vk_op_reduce_f64_push_constants { uint32_t n, mode, count; };
+
 struct vk_op_matmul_f64_push_constants {
     uint32_t M;
     uint32_t N;

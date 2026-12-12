@@ -298,6 +298,7 @@ the source is the authority. "F32" means the inputs and output are float32;
 | `ADD_ID` | `add_id` | F32 with I32 ids |
 | `ACC` | `acc` | F32 |
 | `SET` | `acc` | F32 or I32, all types equal |
+| `RAND` ★ | `rand` | F32 key input and F32 output (`ggml_rand()`, Philox) |
 | `SCALE` | `scale` | F32, contiguous |
 | `SQR`, `SQRT`, `SIN`, `COS`, `CLAMP`, `LEAKY_RELU` | `unary` | F32 or F16, output type = input type |
 | `LOG` | `log` | F32 or F16, output type = input type |
@@ -376,6 +377,7 @@ the source is the authority. "F32" means the inputs and output are float32;
 | `CONV_TRANSPOSE_1D` | `conv_transpose_1d` | F32 |
 | `POOL_1D` | `pool1d` | F32, contiguous; `ne[4] == 1` |
 | `POOL_2D` | `pool2d` | F32, contiguous |
+| `POOL_2D_BACK` ★ | `pool2d_back` | F32 gradient, contiguous; max or average pooling; the forward input may be F16 |
 | `TIMESTEP_EMBEDDING` | `timestep_embedding` | F32 |
 
 ### Sequence models
@@ -388,6 +390,7 @@ the source is the authority. "F32" means the inputs and output are float32;
 | `SSM_SCAN_BACK` ★ | `ssm_scan_back` | Mamba-2 layout; `d_state` 128 or 256; float atomics; scratch ≤ ¼ of VRAM |
 | `RWKV_WKV6`, `RWKV_WKV7` | `wkv6`, `wkv7` | always |
 | `GATED_LINEAR_ATTN` | `gla` | F32, head size 64; `ne[4] == 1` |
+| `RWKV_WKV6_BACK`, `RWKV_WKV7_BACK`, `GATED_LINEAR_ATTN_BACK` ★ | `wkv6_back`, `wkv7_back`, `gla_back`; `seq_partial_sum` (second pass of WKV6) | F32, contiguous, head size 64; the sequences divide the tokens; scratch ≤ ¼ of VRAM |
 | `GATED_DELTA_NET` | `gated_delta_net` | F32; state size 16, 32, 64 or 128 |
 | `SOLVE_TRI` | `solve_tri` | F32; size limited by shared memory |
 
@@ -409,12 +412,19 @@ the source is the authority. "F32" means the inputs and output are float32;
 | `QCONV_I32` ★ | `qconv_i32` | int8 `QLinearConv`: contiguous, I32 bias, output grid within workgroup limits |
 | `QMATMUL_I32` ★ | `qmatmul_i32` | int8 `QLinearMatMul`, 2-D, contiguous; `M·N·K` ≤ `GGMLR_QI32_MAX_WORK`; off with `GGMLR_ONNX_GPU_QMATMUL=0` |
 
+### Window, relative-position and masking ops
+
+| Op | Shader(s) | Vulkan |
+|---|---|---|
+| `DIAG_MASK_ZERO` ★ | `diag_mask_inf` (built with `MASK_ZERO`) | F32, src and dst contiguous |
+| `WIN_PART`, `WIN_UNPART` ★ | `win_part` | F32, contiguous; image `[C, W, H]` with `ne[3] == 1` |
+| `GET_REL_POS` ★ | `rel_pos` | F16, contiguous |
+| `ADD_REL_POS` ★ | `rel_pos` | F32, contiguous; `src0->ne[3] == 1` |
+
 ### CPU only
 
 No Vulkan kernel; these always run on the CPU, also when a GPU is present:
-`DIAG_MASK_ZERO`, `POOL_2D_BACK`, `WIN_PART`, `WIN_UNPART`, `GET_REL_POS`,
-`ADD_REL_POS`, `RWKV_WKV6_BACK`, `RWKV_WKV7_BACK`, `GATED_LINEAR_ATTN_BACK`,
-and the user callbacks `MAP_CUSTOM1/2/3` and `CUSTOM`.
+the user callbacks `MAP_CUSTOM1/2/3` and `CUSTOM`.
 
 ### Additions inside shared shaders
 

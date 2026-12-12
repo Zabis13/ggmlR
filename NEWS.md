@@ -1,3 +1,8 @@
+# ggmlR 0.9.4
+
+* `ggml_crossprod_f64()` and `ggml_tcrossprod_f64()` compute matrix cross products in double precision on Vulkan GPUs.
+* `ggml_dot_f64()`, `ggml_sum_f64()`, `ggml_mean_f64()` and `ggml_cumsum_f64()` support double-precision GPU computation with automatic CPU fallback.
+
 # ggmlR 0.9.3
 
 * `ggml_callback_model_checkpoint()` saves the model during training, every N epochs or only the best one; `ggml_fit(resume = )` continues an interrupted run from such a checkpoint (weights, Adam state, history, callback states, RNG and data order — bit-identical to an uninterrupted run on the CPU). `ggml_callback_early_stopping(restore_best_weights = TRUE)` puts back the best epoch's weights.

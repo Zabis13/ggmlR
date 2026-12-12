@@ -672,3 +672,62 @@ bool ggml_vk_nms_run(
 
     return true;
 }
+
+// FP64 reductions and inclusive scan. Each level produces one total per
+// workgroup. Scan propagates the scanned totals back down in reverse order.
+bool ggml_vk_reduce_f64_run(ggml_backend_t backend, const double * x, const double * y,
+                            double * out, unsigned int n, unsigned int mode) try {
+    if (!ggml_backend_is_vk(backend) || !n || mode > 3 || (mode == 1 && !y)) return false;
+    auto * ctx = (ggml_backend_vk_context *) backend->context;
+    vk_device& device = ctx->device;
+    auto& pipeline = device->pipeline_reduce_f64;
+    if (!pipeline || n > device->properties.limits.maxStorageBufferRange / sizeof(double))
+        return false;
+
+    const bool scan = mode == 3;
+    std::vector<uint32_t> sizes{n};
+    do {
+        sizes.push_back(CEIL_DIV(sizes.back(), 256u));
+    } while (sizes.back() > 1);
+    const uint32_t levels = sizes.size() - 1;
+    std::vector<vk_buffer> data;
+    for (uint32_t len : sizes)
+        data.push_back(ggml_vk_create_buffer_device(device, len * sizeof(double)));
+    ggml_vk_buffer_write(data[0], 0, x, n * sizeof(double));
+    vk_buffer rhs = mode == 1 ? ggml_vk_create_buffer_device(device, n * sizeof(double)) : data[0];
+    if (mode == 1) ggml_vk_buffer_write(rhs, 0, y, n * sizeof(double));
+
+    ctx->pipeline_descriptor_set_requirements = 0;
+    ctx->descriptor_set_idx = 0;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, scan ? 2 * levels - 1 : levels);
+    vk_context subctx = ggml_vk_create_context(ctx, ctx->compute_cmd_pool);
+    ggml_vk_ctx_begin(device, subctx);
+    auto dispatch = [&](uint32_t level, uint32_t op) {
+        const uint32_t groups = sizes[level + 1];
+        const uint32_t cols = std::min(groups, 65535u);
+        const vk_op_reduce_f64_push_constants pc{sizes[level], op, n};
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            { vk_subbuffer{data[level], 0, sizes[level] * sizeof(double)},
+              vk_subbuffer{rhs, 0, n * sizeof(double)},
+              vk_subbuffer{data[level + 1], 0, groups * sizeof(double)} },
+            pc, {cols * 256u, CEIL_DIV(groups, cols), 1});
+    };
+    for (uint32_t i = 0; i < levels; ++i) {
+        if (i) ggml_vk_sync_buffers(ctx, subctx);
+        dispatch(i, i && mode == 1 ? 0 : mode);
+    }
+    if (scan) {
+        for (uint32_t i = levels - 1; i > 0; --i) {
+            ggml_vk_sync_buffers(ctx, subctx);
+            dispatch(i - 1, 4);
+        }
+    }
+    ggml_vk_ctx_end(subctx);
+    ggml_vk_submit(subctx, ctx->fence);
+    ggml_vk_wait_for_fence(ctx);
+    ggml_vk_buffer_read(scan ? data.front() : data.back(), 0, out, (scan ? n : 1) * sizeof(double));
+    return true;
+}
+catch (const std::exception&) {
+    return false;
+}

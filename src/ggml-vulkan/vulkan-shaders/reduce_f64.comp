@@ -1,0 +1,46 @@
+#version 450
+
+// Modes: 0 sum, 1 dot, 2 mean, 3 inclusive scan, 4 propagate scan offsets.
+layout(local_size_x = 256) in;
+layout(binding = 0) buffer X { double x[]; };
+layout(binding = 1) readonly buffer Y { double y[]; };
+layout(binding = 2) buffer Totals { double totals[]; };
+layout(push_constant) uniform Params { uint n; uint mode; uint count; } p;
+shared double tile[256];
+
+void main() {
+    uint block_id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint i = block_id * 256u + lane;
+    if (p.mode == 4u) {
+        if (i < p.n && block_id > 0u) x[i] += totals[block_id - 1u];
+        return;
+    }
+    double v = 0.0LF;
+    if (i < p.n) {
+        v = x[i];
+        if (p.mode == 1u) v *= y[i];
+    }
+    tile[lane] = v;
+    barrier();
+    if (p.mode == 3u) {
+        for (uint step = 1u; step < 256u; step <<= 1u) {
+            if (lane >= step) v += tile[lane - step];
+            barrier();
+            tile[lane] = v;
+            barrier();
+        }
+        if (i < p.n) x[i] = v;
+        if (lane == 255u && block_id * 256u < p.n) totals[block_id] = v;
+    } else {
+        for (uint step = 128u; step > 0u; step >>= 1u) {
+            if (lane < step) tile[lane] += tile[lane + step];
+            barrier();
+        }
+        if (lane == 0u && i < p.n) {
+            double s = tile[0];
+            if (p.mode == 2u && p.n <= 256u) s /= double(p.count);
+            totals[block_id] = s;
+        }
+    }
+}

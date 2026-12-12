@@ -183,3 +183,28 @@ twentieth of its error, so it is the usual choice; `q4_0` mainly saves memory.
 The parsnip engine and the mlr3 learners take the same choice as
 `weight_type` (`set_engine("ggml", weight_type = "q8_0")`,
 `lrn("regr.ggml", weight_type = "q8_0")`), applied after training.
+
+### Choosing the type by a tolerance: `ggml_quantize_auto()`
+
+Instead of picking a type by hand, `ggml_quantize_auto()` tries `"q4_0"`,
+`"q8_0"` and `"f16"` on held-out data and returns the most compressed model whose
+metric stays within `tolerance` of the f32 model. It is a separate step on a
+trained or loaded model, so it can be rerun with other tolerances or data
+without retraining.
+
+```{r}
+# for a real check use rows the model was not trained on
+res <- ggml_quantize_auto(model, x[385:512, ], y[385:512, , drop = FALSE],
+                          tolerance = 0.01, metric = "mse")
+res$type            # chosen type; "f32" if none passes
+res$table           # per type: size, metric, degradation, passed
+q <- res$model
+```
+
+The tolerance is absolute, in the units of the metric (for `"accuracy"`,
+`0.01` is one percentage point). `metric` is `"loss"` (the default), `"accuracy"`,
+`"mse"`, `"mae"`, or a `function(pred, y)` returning one number (then set
+`higher_is_better`). `search = "first"` stops at the first type that passes;
+`search = "all"` evaluates every type. If no type passes, the f32 model is
+returned with a message, not an error. A validation set under 100 rows gives a
+warning, because the metric is then noisy.

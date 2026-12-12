@@ -13,9 +13,10 @@ vignette: >
 knitr::opts_chunk$set(eval = identical(Sys.getenv("NOT_CRAN"), "true"))
 ```
 
-ggmlR provides `dp_train()` for data-parallel training across multiple GPUs
-(or CPU cores).  Each replica processes a unique sample per step; gradients
-are averaged and applied once.
+ggmlR provides `dp_train()` for data-parallel training with several model
+replicas, one per GPU (with `n_gpu = 1` it is a plain single-device loop). Each
+replica processes a different sample per step; gradients are averaged and
+applied once.
 
 ```{r}
 library(ggmlR)
@@ -78,10 +79,10 @@ result <- dp_train(
   n_gpu      = 1L,         # set to ggml_vulkan_device_count() for multi-GPU
   n_iter     = 2000L,
   lr         = 1e-3,
-  verbose    = TRUE
+  verbose    = 500L        # print the loss every 500 iterations
 )
 
-cat("Final loss:", result$loss, "\n")
+cat("Final loss:", tail(result$loss_history, 1), "\n")
 model <- result$model
 ```
 
@@ -107,8 +108,11 @@ result_mg <- dp_train(
 )
 ```
 
-With `n_gpu = 2` the effective batch is 2 and training is ~2x faster (ignoring
-communication overhead).
+`n_iter` counts iterations, and each iteration consumes `n_gpu` samples, taken
+round-robin from `data`. With `n_gpu = 2` the effective batch is 2, so a pass
+over the data takes half as many iterations. The replicas are run one after
+another from R, so do not count on a 2x wall-clock speedup; the gain is in
+samples per optimizer step.
 
 ---
 
@@ -126,9 +130,44 @@ result <- dp_train(
   n_gpu      = 1L,
   n_iter     = 2000L,
   lr         = 1e-3,
-  max_norm   = 1.0       # clip to unit norm
+  max_norm   = 1.0,      # clip to unit norm
+  verbose    = FALSE
 )
 ```
+
+---
+
+## 4.1 Optimizer and learning-rate schedule
+
+`dp_train()` uses Adam with `lr` by default. To use another optimizer, pass
+`optimizer =`, a *factory*: a function of the parameters that returns an
+optimizer. It is a factory because the replicas, and so the parameters, are
+created inside `dp_train()`. Give either `lr` or `optimizer`, not both (that
+is an error). To schedule the learning rate, return
+`list(optimizer = , scheduler = )`; the scheduler's `$step()` is called once
+per iteration, so step-based schedulers count iterations, not epochs.
+
+```{r}
+result_sched <- dp_train(
+  make_model = make_model,
+  data       = dp_data,
+  loss_fn    = function(out, tgt) ag_softmax_cross_entropy_loss(out, tgt),
+  forward_fn = function(model, s)  model$forward(ag_tensor(s$x)),
+  target_fn  = function(s)         s$y,
+  n_gpu      = 1L,
+  n_iter     = 500L,
+  optimizer  = function(p) {
+    o <- optimizer_adam(p, lr = 1e-2)
+    list(optimizer = o, scheduler = lr_scheduler_cosine(o, T_max = 500L))
+  },
+  verbose    = FALSE
+)
+```
+
+The result is a list with `params`, `model` (replica 0), `loss_history` (the
+mean loss of each iteration), `optimizer` and `scheduler`; the optimizer's
+state is bound to replica 0, so keep using it with `result$model` to continue
+training.
 
 ---
 

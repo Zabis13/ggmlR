@@ -1967,6 +1967,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // the device reports fp64 support (otherwise the double kernel is invalid).
     if (device->physical_device.getFeatures().shaderFloat64) {
         ggml_vk_create_pipeline(device, device->pipeline_matmul_f64, "matmul_f64", matmul_f64_len, matmul_f64_data, "main", 3, sizeof(vk_op_matmul_f64_push_constants), {16, 16, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_reduce_f64, "reduce_f64", reduce_f64_len, reduce_f64_data, "main", 3, sizeof(vk_op_reduce_f64_push_constants), {256, 1, 1}, {}, 1);
     }
 
     // Sparse LogNormalize: 3 buffers (vals rw, factor, col_of_nnz), one thread

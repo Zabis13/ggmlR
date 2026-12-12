@@ -111,3 +111,56 @@ test_that("ggml_matmul_f64 GPU path matches base R to double precision", {
   relerr <- function(a, b) max(abs(a - b)) / max(abs(b))
   expect_lt(relerr(g, P %*% Q), 1e-10)
 })
+
+test_that("FP64 cross products preserve orientation, precision and dimnames", {
+  x <- matrix(seq_len(51) + 1e-9, 17, dimnames = list(letters[1:17], LETTERS[1:3]))
+  y <- x[, 2:3]
+  for (dev in c("cpu", "gpu")) {
+    expect_equal(ggml_crossprod_f64(x, y, dev), crossprod(x, y), tolerance = 1e-13)
+    expect_equal(ggml_tcrossprod_f64(t(x), t(y), dev), tcrossprod(t(x), t(y)),
+                 tolerance = 1e-13)
+    expect_equal(ggml_crossprod_f64(x, device = dev), crossprod(x), tolerance = 1e-13)
+    expect_equal(ggml_tcrossprod_f64(x, device = dev), tcrossprod(x), tolerance = 1e-13)
+  }
+  expect_error(ggml_crossprod_f64(x, t(x)), "non-conformable")
+  expect_error(ggml_tcrossprod_f64(x, y), "non-conformable")
+})
+
+test_that("FP64 reductions handle empty and non-finite inputs", {
+  expect_identical(ggml_sum_f64(numeric()), 0)
+  expect_identical(ggml_dot_f64(numeric(), numeric()), 0)
+  expect_true(is.nan(ggml_mean_f64(numeric())))
+  expect_identical(ggml_cumsum_f64(numeric()), numeric())
+  expect_error(ggml_dot_f64(1:2, 1), "same length")
+  expect_identical(ggml_cumsum_f64(c(a = 1, b = NA_real_)), c(a = 1, b = NA_real_))
+})
+
+test_that("FP64 reductions span partial blocks and multiple scan levels", {
+  for (n in c(1L, 255L, 256L, 257L, 65537L)) {
+    x <- seq_len(n) / 1024 + 2^-35
+    y <- rep_len(c(0.5, 1, 2), n)
+    for (dev in c("cpu", "gpu")) {
+      expect_equal(ggml_sum_f64(x, dev), sum(x), tolerance = 1e-13)
+      expect_equal(ggml_dot_f64(x, y, dev), sum(x * y), tolerance = 1e-13)
+      expect_equal(ggml_mean_f64(x, dev), mean(x), tolerance = 1e-13)
+      expect_equal(ggml_cumsum_f64(x, dev), cumsum(x), tolerance = 1e-13)
+    }
+  }
+})
+
+test_that("FP64 Vulkan reductions return results without CPU fallback", {
+  skip_if_not(.ggmlr_gpu_usable(), "no Vulkan device")
+  old <- ag_default_device()
+  withr::defer(ag_device(old))
+  ag_device("gpu")
+  backend <- .ag_device_state$backend
+  probe <- .ggmlr_gpu_matmul_f64(matrix(1), matrix(1))
+  skip_if(is.null(probe), "FP64 matrix pipeline unavailable")
+  x <- seq_len(65537L) / 1024 + 2^-35
+  y <- rep_len(c(-0.5, 1, 2), length(x))
+  refs <- list(sum(x), sum(x * y), mean(x), cumsum(x))
+  for (op in 0:3) {
+    out <- .Call("R_ggml_reduce_f64", backend, x, y, op, PACKAGE = "ggmlR")
+    expect_equal(out, refs[[op + 1L]], tolerance = 1e-13)
+  }
+})

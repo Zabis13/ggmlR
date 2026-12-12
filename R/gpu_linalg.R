@@ -72,7 +72,7 @@
 # double to machine precision (~1e-15). Returns an R matrix, or NULL to fall back
 # (no live Vulkan backend, or the device lacks the shaderFloat64 feature so the
 # pipeline was never created and the dispatch returns failure).
-.ggmlr_gpu_matmul_f64 <- function(A, B) {
+.ggmlr_gpu_matmul_f64 <- function(A, B, trans_a = FALSE, trans_b = FALSE) {
   orig_device <- ag_default_device()
   on.exit(tryCatch(ag_device(orig_device), error = function(e) NULL), add = TRUE)
   ok <- tryCatch({ ag_device("gpu"); TRUE }, error = function(e) FALSE)
@@ -80,12 +80,15 @@
   backend <- .ag_device_state$backend
   if (is.null(backend) || !ggml_vulkan_is_backend(backend)) return(NULL)
 
-  M <- nrow(A); K <- ncol(A); N <- ncol(B)
-  # the kernel is row-major; R matrices are column-major, so t(A)/t(B) give the
-  # row-major streams. The M*N result comes back row-major -> read as [N,M] and
-  # transpose to the [M,N] R matrix.
+  # Column-major storage already gives the row-major stream of a transpose.
+  M <- if (trans_a) ncol(A) else nrow(A)
+  K <- if (trans_a) nrow(A) else ncol(A)
+  N <- if (trans_b) nrow(B) else ncol(B)
+  if (!M || !K || !N) return(NULL)
   cvec <- tryCatch(
-    .Call("R_ggml_matmul_f64", backend, as.double(t(A)), as.double(t(B)),
+    .Call("R_ggml_matmul_f64", backend,
+          as.double(if (trans_a) A else t(A)),
+          as.double(if (trans_b) B else t(B)),
           as.integer(M), as.integer(N), as.integer(K), PACKAGE = "ggmlR"),
     error = function(e) NULL)
   if (is.null(cvec)) return(NULL)
@@ -403,3 +406,101 @@ methods::setMethod("show", "ggml_matrix", function(object) {
               d[1L], d[2L], object@device, object@prec))
   invisible(object)
 })
+
+#' Double-precision cross products on Vulkan
+#'
+#' Compute cross products in FP64 with a CPU fallback.
+#' @param A Numeric matrix.
+#' @param B Numeric matrix with the same number of rows (crossprod) or columns
+#'   (tcrossprod) as A. Defaults to A.
+#' @param device See \code{\link{ggml_matmul_f64}}.
+#' @return A double matrix as in \code{crossprod} or \code{tcrossprod}.
+#' @export
+ggml_crossprod_f64 <- function(A, B = NULL, device = "auto") {
+  .ggmlr_cross_f64(A, B, device, FALSE)
+}
+
+#' @rdname ggml_crossprod_f64
+#' @export
+ggml_tcrossprod_f64 <- function(A, B = NULL, device = "auto") {
+  .ggmlr_cross_f64(A, B, device, TRUE)
+}
+
+.ggmlr_cross_f64 <- function(A, B, device, trans) {
+  A <- .ggmlr_as_dmat(A)
+  if (!is.null(B)) B <- .ggmlr_as_dmat(B)
+  rhs <- if (is.null(B)) A else B
+  axis <- if (trans) 1L else 2L
+  if (dim(A)[3L - axis] != dim(rhs)[3L - axis])
+    stop("non-conformable arguments", call. = FALSE)
+  backend <- .ggmlr_linalg_backend(device, as.double(length(A)) * dim(rhs)[axis])
+  if (backend == "gpu") {
+    out <- .ggmlr_gpu_matmul_f64(A, rhs, trans_a = !trans, trans_b = trans)
+    if (!is.null(out))
+      return(.ggmlr_set_dimnames(out, dimnames(A)[[axis]], dimnames(rhs)[[axis]]))
+  }
+  if (trans) tcrossprod(A, B) else crossprod(A, B)
+}
+
+#' Double-precision reductions and cumulative sums on Vulkan
+#'
+#' Parallel summation can differ from sequential R arithmetic by rounding.
+#' Empty or non-finite inputs and unavailable FP64 devices use the CPU.
+#' @param x Numeric vector.
+#' @param y Numeric vector of the same length as x.
+#' @param device One of "auto", "gpu" or "cpu". Auto uses the same size
+#'   threshold as matrix multiplication, counting one operation per element.
+#' @return A double scalar, or a double vector for cumulative sums.
+#' @export
+ggml_sum_f64 <- function(x, device = "auto") {
+  .ggmlr_reduce_f64(x, NULL, 0L, device)
+}
+
+#' @rdname ggml_sum_f64
+#' @export
+ggml_dot_f64 <- function(x, y, device = "auto") {
+  .ggmlr_reduce_f64(x, y, 1L, device)
+}
+
+#' @rdname ggml_sum_f64
+#' @export
+ggml_mean_f64 <- function(x, device = "auto") {
+  .ggmlr_reduce_f64(x, NULL, 2L, device)
+}
+
+#' @rdname ggml_sum_f64
+#' @export
+ggml_cumsum_f64 <- function(x, device = "auto") {
+  .ggmlr_reduce_f64(x, NULL, 3L, device)
+}
+
+.ggmlr_reduce_f64 <- function(x, y, mode, device) {
+  if (!is.numeric(x) || is.complex(x)) stop("Expected numeric x")
+  n <- length(x)
+  if (mode == 1L && (!is.numeric(y) || is.complex(y) || length(y) != n))
+    stop("Expected numeric y of the same length as x")
+  nm <- if (mode == 3L) names(x)
+  x <- as.double(x)
+  if (mode == 1L) y <- as.double(y)
+  backend <- .ggmlr_linalg_backend(device, n)
+  out <- NULL
+  if (backend == "gpu" && n > 0 && n <= .Machine$integer.max &&
+      all(is.finite(x)) && (mode != 1L || all(is.finite(y)))) {
+    out <- .ggmlr_gpu_reduce_f64(x, y, mode)
+  }
+  if (is.null(out))
+    out <- switch(mode + 1L, sum(x), sum(x * y), mean(x), cumsum(x))
+  if (!is.null(nm)) names(out) <- nm
+  out
+}
+
+.ggmlr_gpu_reduce_f64 <- function(x, y, mode) {
+  orig_device <- ag_default_device()
+  on.exit(tryCatch(ag_device(orig_device), error = function(e) NULL), add = TRUE)
+  tryCatch({
+    ag_device("gpu")
+    backend <- .ag_device_state$backend
+    if (is.null(backend) || !ggml_vulkan_is_backend(backend)) return(NULL)
+    .Call("R_ggml_reduce_f64", backend, x, y, mode, PACKAGE = "ggmlR")
+  }, error = function(e) NULL)
+}

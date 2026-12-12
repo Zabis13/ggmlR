@@ -2,6 +2,7 @@
 // Only compiled when GGML_USE_VULKAN is defined
 
 #include <math.h>
+#include <limits.h>
 #include <R.h>
 #include <Rinternals.h>
 #include "ggml.h"
@@ -1150,6 +1151,25 @@ SEXP R_ggml_matmul_f64(SEXP backend_ptr, SEXP a_, SEXP b_,
     return out;
 #else
     error("Vulkan support not compiled");
+    return R_NilValue;
+#endif
+}
+
+SEXP R_ggml_reduce_f64(SEXP backend_ptr, SEXP x, SEXP y, SEXP op) {
+#ifdef GGML_USE_VULKAN
+    ggml_backend_t backend = (ggml_backend_t) R_ExternalPtrAddr(backend_ptr);
+    int mode = asInteger(op);
+    R_xlen_t n = XLENGTH(x);
+    if (!backend || mode < 0 || mode > 3 || TYPEOF(x) != REALSXP ||
+        (mode == 1 && (TYPEOF(y) != REALSXP || XLENGTH(y) != n)))
+        error("Invalid FP64 reduction arguments");
+    if (!n || n > INT_MAX) return R_NilValue;
+    SEXP out = PROTECT(allocVector(REALSXP, mode == 3 ? n : 1));
+    bool ok = ggml_vk_reduce_f64_run(backend, REAL(x), mode == 1 ? REAL(y) : NULL,
+                                     REAL(out), (unsigned int)n, mode);
+    UNPROTECT(1);
+    return ok ? out : R_NilValue;
+#else
     return R_NilValue;
 #endif
 }

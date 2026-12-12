@@ -263,17 +263,12 @@ G  <- crossprod(Ag)           # GPU
   the multiply is large enough to amortise the host↔VRAM transfer; small
   multiplies and machines without a GPU stay on the CPU. Force it with
   `device = "gpu"` / `"cpu"`.
-- **Precision** — R multiplies in double precision (f64); a GPU offers f32 at
-  best, so the GPU path is a fast *approximate* multiply, not a bit-for-bit
-  replacement. `prec = "f32"` (default) requests f32 accumulation; how close the
-  result lands depends on the Vulkan driver (some, e.g. RADV/Mesa, accumulate in
-  f16 regardless, giving ~`1e-3` relative error either way). `prec = "f16"` only
-  lowers precision further, for speed.
-- **Full double precision** — need bit-accurate results? `ggml_matmul_f64(A, B)`
-  runs the multiply in fp64 on the GPU, matching R's `%*%` to ~`1e-15`. It only
-  pays off on data-centre cards with fast fp64 (Tesla P100/V100, Instinct);
-  consumer GPUs cripple fp64, so it falls back to (and is usually slower than)
-  the CPU there.
+- **Precision** — `ggml_matmul()`, `ggml_crossprod()` and `ggml_tcrossprod()`
+  request FP32 accumulation by default. Use `prec = "f16"` for lower precision.
+- **Double precision** — `ggml_matmul_f64()`, `ggml_crossprod_f64()`,
+  `ggml_tcrossprod_f64()`, `ggml_dot_f64()`, `ggml_sum_f64()`, `ggml_mean_f64()`
+  and `ggml_cumsum_f64()` use FP64 on supported Vulkan GPUs and fall back to
+  the CPU when FP64 is unavailable. Parallel summation can affect rounding.
 
 ## Sequential API
 
@@ -1879,10 +1874,10 @@ reference. Indicative numbers at 2000 cells:
 | `umap` pipeline | kd-tree kNN + sparse fuzzy graph + GPU SGD | ~13× (≈1.45 s → 0.11 s) |
 | `umap` SGD shader alone | one GPU dispatch per epoch | ~10⁹ edge-updates/s |
 
-The whole pipeline A/B is reproducible with `inst/examples/seurat_op2_gpu.R`,
-which runs the classic Seurat route twice — stock CPU vs `RunGGML()` on the GPU —
-on the Kaggle *Open Problems – Single-Cell Perturbations* counts (18 211 genes ×
-240 090 PBMCs), then checks the two arms agree. A representative run (11 %
+A whole-pipeline A/B ran the classic Seurat route twice — stock CPU vs
+`RunGGML()` on the GPU — on the Kaggle *Open Problems – Single-Cell
+Perturbations* counts (18 211 genes × 240 090 PBMCs), then checked the two arms
+agree. A representative run (11 %
 subsample = 23 279 cells, 2000 HVGs, 50 PCs, `--gpu-knn`, AMD RADV):
 
 | step | cpu (s) | gpu (s) | speedup |

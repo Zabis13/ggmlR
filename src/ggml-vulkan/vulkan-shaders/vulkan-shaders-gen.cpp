@@ -1153,6 +1153,7 @@ void process_shaders() {
 
     // FP64 matmul (PoC, benchmark only): fixed double types, no variants.
     string_to_spv("matmul_f64", "matmul_f64.comp", {});
+    string_to_spv("reduce_f64", "reduce_f64.comp", {});
 
     // Sparse LogNormalize: elementwise map over a dgCMatrix's stored non-zeros.
     // Fixed types (float values / uint column index), no variants.

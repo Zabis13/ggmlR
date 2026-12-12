@@ -253,17 +253,23 @@ my_inference <- function(input) {
 
 ## 7. Thread count
 
-ggmlR manages the CPU thread count via `ggmlR_get_n_threads()` (exported from
-`r_interface.c`).  If your package calls `ggml_backend_cpu_init()` directly,
-set the thread count to match:
+ggmlR manages the CPU thread count itself: `ggmlR::ggml_get_n_threads()` returns
+it and `ggmlR::ggml_set_n_threads()` changes it. The C function behind them,
+`ggmlR_get_n_threads()`, lives in ggmlR's own shared library, not in
+`libggml.a` (and is not in the installed headers), so C code in your package
+cannot link to it. Read the value in R and pass it to your C code:
+
+```{r}
+my_inference <- function(input) {
+  .Call("R_my_inference", as.numeric(input), ggmlR::ggml_get_n_threads())
+}
+```
 
 ```c
 #include "ggml-backend.h"
-/* ggmlR_get_n_threads() is exported by ggmlR — link against libggml.a */
-extern int ggmlR_get_n_threads(void);
-
+/* n_threads arrives from R as an extra argument of the .Call */
 ggml_backend_t cpu = ggml_backend_cpu_init();
-ggml_backend_cpu_set_n_threads(cpu, ggmlR_get_n_threads());
+ggml_backend_cpu_set_n_threads(cpu, n_threads);
 ```
 
 This ensures your package respects the same thread limit as ggmlR (important

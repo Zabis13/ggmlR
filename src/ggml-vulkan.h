@@ -182,6 +182,10 @@ GGML_BACKEND_API bool ggml_vk_matmul_f64_run(
     const double * a, const double * b, double * c,
     unsigned int M, unsigned int N, unsigned int K);
 
+GGML_BACKEND_API bool ggml_vk_reduce_f64_run(
+    ggml_backend_t backend, const double * x, const double * y, double * out,
+    unsigned int n, unsigned int mode);
+
 // Sparse LogNormalize over a dgCMatrix's stored non-zeros, dispatched directly.
 // vals is nnz floats updated in place; factor is scale_factor/colSum per column
 // (n_cols floats); col_of_nnz is the 0-based column of each stored value (nnz

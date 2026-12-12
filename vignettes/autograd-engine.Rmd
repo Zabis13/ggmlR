@@ -81,6 +81,16 @@ returns an environment keyed by tensor id, which is what an optimizer's
 | `ag_slice_rows(x, from, n)` | Rows `from+1..from+n` (0-based `from`); gradient zero outside |
 | `ag_concat_rows(a, b)` | `rbind(a, b)`, same number of columns; gradient split back by rows |
 | `ag_softmax_cross_entropy_loss(logits, y)` | Fused softmax + cross-entropy |
+| `ag_slice_cols(x, from, n)` / `ag_concat_cols(...)` | Column counterparts of the row ops (a time step along the batch axis) |
+| `ag_permute(x, shape, perm)` | Permute the axes of one sample (`aperm()` semantics); `x` is `[prod(shape), B]` |
+| `ag_scatter_add(x, index, size)` | Add columns of `x` into `size` columns by a 0-based `index`; the adjoint of a gather |
+| `ag_div(A, B)`, `ag_sqrt(x)`, `ag_abs(x)` | Division, square root, absolute value |
+| `ag_minimum(A, B)`, `ag_maximum(A, B)` | Element-wise min / max (e.g. PPO's clipped objective) |
+| `ag_where(cond, A, B)` | `A` where `cond` is 1, `B` where it is 0; no gradient into `cond` |
+| `ag_softplus(x)`, `ag_sin(x)`, `ag_cos(x)` | More activations / functions, with gradients |
+| `ag_logsumexp(x)` | Column-wise log-sum-exp of `[n, batch]` -> `[1, batch]` |
+| `ag_silu(x)` | SiLU / swish activation |
+| `ag_detach(x)` | Stop gradient: the value, off the tape (TD targets, advantages) |
 | `ag_multihead_attention(...)` | Multi-head attention module, one head at a time |
 | `ag_flash_attention(q, k, v, n_heads)` | All heads in one fused op, gradient in one more (section 3.1) |
 
@@ -367,6 +377,12 @@ ag_dtype(if (device == "gpu") "f16" else "f32")
 # All subsequent ag_param / ag_tensor use the selected dtype
 ```
 
+Under f16 the backward pass runs as one graph on the device, like in f32:
+gradients, constants and accumulation stay in f32 while the kernels read the
+f16 forward values, so small gradients do not underflow and no loss scaling is
+needed. `ggmlR:::ag_backward_path()` (internal) reports whether a step used the graph or fell back
+to the per-operation closures.
+
 See also `vignette("gpu-vulkan", package = "ggmlR")` for device management.
 
 ---
@@ -490,6 +506,59 @@ Indices given from R are checked; inside a GPU recording they are clamped to
 or re-uploading it records the graph anew. Switching to the CPU moves GPU
 buffers to the host first, which needs about twice their device size.
 
+`ag_buffer_copy_from(buf, tensor, backend, col_offset)` copies a ggml tensor
+that already lives on the device (for example an environment's observations)
+into the buffer without the host; a copy that would need the host is an error
+unless `via_host = "allow"`.
+
+### Writing from a recording and repeating it
+
+`ag_set_rows(buf, idx, x)` writes the columns of `x` into columns `idx` of a
+buffer. Inside `ag_capture()` the write is a node of the recorded graph, so
+every replay updates the device state (a counter, a board) that the next replay
+reads, and a recording that only writes may return `NULL`.
+`ag_capture_repeat(f, n, ...)` runs such a function `n` times with one
+upload and one wait at the end. On Vulkan the command buffers are recorded
+once and submitted `n` times; `GGMLR_VK_GRAPH_RECORD=0` turns that off.
+
+```{r}
+ag_device("cpu")
+cnt <- ag_buffer(rows = 1, capacity = 1)
+ag_buffer_write(cnt, matrix(0), col_offset = 0)
+
+tick <- ag_capture(function(idx, inc) {          # a captured function needs inputs
+  cur <- ag_get_rows(cnt, idx)                  # column 0
+  ag_set_rows(cnt, idx, ag_add(cur, inc))
+  NULL
+}, params = list(cnt))
+ag_capture_repeat(tick, 5L, idx = matrix(0), inc = matrix(1))
+ag_buffer_read(cnt, col_offset = 0, k = 1)      # 5
+ag_buffer_free(cnt)
+```
+
+### Action selection on the device
+
+Choosing an action from a policy head can stay on the device and be part of one
+recording: `ag_log_softmax()`, `ag_sample_categorical(x, key = )` (Gumbel-max,
+returns a `[1, batch]` tensor of 0-based indices), `ag_argmax(x, as_tensor =
+TRUE)` for the greedy choice, and `ag_gather()` for the log-probability of the
+chosen action. Only a two-number key goes up; the logits do not come down.
+`ag_rand(key, dist, dims, stream)` draws `"uniform"`, `"gumbel"` or `"normal"`
+numbers with a counter-based generator (Philox): the same key gives the same
+numbers on CPU and GPU, and keys from `runif()` make a run follow `set.seed()`.
+
+```{r}
+set.seed(1)
+Wp  <- ag_param(matrix(rnorm(3 * 4) * 0.5, 3, 4))   # 3 actions
+act <- ag_capture(function(x, key) {
+  lp <- ag_log_softmax(ag_matmul(Wp, x))            # [3, B]
+  a  <- ag_sample_categorical(lp, key = key)        # [1, B]
+  list(a = a, logp = ag_gather(lp, a))
+}, params = list(Wp))
+r <- act(x = matrix(rnorm(4 * 5), 4, 5), key = matrix(runif(2), 2, 1))
+r$a
+```
+
 ---
 
 ## 12. Data-parallel training
@@ -522,6 +591,48 @@ y    <- conv$forward(ag_tensor(matrix(runif(64 * 2), 64, 2)))   # two 8x8 images
 
 `ag_conv_transpose2d_layer()` upsamples (decoders); on the GPU convolutions train
 in one graph and can be recorded by `ag_capture_step()`.
+
+The functional forms take the weight explicitly. `ag_conv2d()` and
+`ag_conv_transpose2d()` need `in_shape = c(C, H, W)` and `kernel_size`; pooling
+uses the same image layout, `[C*H*W, batch]`:
+
+```{r}
+x  <- ag_tensor(matrix(runif(3 * 8 * 8 * 2), 3 * 8 * 8, 2))   # two RGB 8x8 images
+w  <- ag_param(matrix(rnorm(4 * 3 * 3 * 3, sd = 0.1), 4))     # 4 filters 3x3
+h  <- ag_conv2d(x, w, in_shape = c(3, 8, 8), kernel_size = 3, padding = 1)
+hp <- ag_max_pool2d(h, in_shape = c(4, 8, 8), kernel_size = 2)  # 4 x 4 x 4
+dim(as.matrix(hp))
+```
+
+`ag_avg_pool2d()` has the same arguments (`stride` defaults to `kernel_size`).
+On the CPU the convolution is an R reference path, not a fast one; use the GPU
+for real work.
+
+A single recurrent step, for rollouts, uses the cell directly:
+`ag_lstm_cell()` / `ag_gru_cell()` with `cell$forward(x, state, starts = )`,
+where `starts` (0/1 per sample) resets the state at episode boundaries.
+
+### Custom operations and eager memory
+
+`ag_function(forward, backward)` turns any R computation with a hand-written
+gradient into a tape operation (like torch's `autograd_function()`); it runs in
+R, so on the GPU it downloads its inputs and cannot be used in `ag_capture()`.
+`ag_gradcheck()` checks such a backward numerically.
+
+```{r}
+pow <- ag_function(
+  forward  = function(ctx, x, p) { ctx$save_for_backward(x = x); ctx$p <- p; x^p },
+  backward = function(ctx, grad_output)
+    list(x = grad_output * ctx$p * ctx$saved$x^(ctx$p - 1)))
+xp <- ag_param(matrix(c(1, 2, 3, 4), 2))
+with_grad_tape(loss <- ag_sum(pow(xp, 3)))
+invisible(backward(loss))
+xp$grad            # 3 * x^2
+```
+
+On the GPU, eager forwards outside a tape (validation between `ag_capture_step()`
+replays) keep their device memory until the process ends. Wrap them in
+`ag_pass_scope(expr)` to free it on exit; return host values (`as.matrix()`).
 
 ---
 
@@ -570,6 +681,9 @@ round(g$advantages, 3)
   prioritized (`ag_per_sampler()` is the sampler alone), with save / load.
 * **Target networks**: `ag_soft_update(target, source, tau)` (Polyak) and
   `ag_hard_update()`.
+* **More**: `ag_smooth_l1_loss()`, `ag_normal_entropy()` for Gaussian
+  policies, `ag_replay_buffer_load()` to restore a saved buffer, and
+  `ag_scatter_add()` (section 2) for the C51 projection.
 
 The README section *Reinforcement learning building blocks* shows them together
 in DQN / PPO / DreamerV3-style code.

@@ -101,6 +101,8 @@ model <- ggml_fit(
 )
 ```
 
+Batch order follows R's RNG, so `set.seed()` before `ggml_fit()` reproduces it.
+
 ### 1.4 Evaluate and predict
 
 ```{r}
@@ -148,6 +150,20 @@ model3 <- ggml_model_sequential() |>
 
 model3 <- ggml_copy_weights(model, model3)
 all.equal(ggml_predict(model3, x_val), ggml_predict(model, x_val))
+```
+
+`ggml_serialize_model()` / `ggml_unserialize_model()` do the same through a raw
+vector instead of a file -- for a database column, an upload or a shared pin.
+The format has a CRC, is the same on every platform and holds no backend (a
+model trained on the GPU loads on the CPU). By default reading never runs
+code, so bytes from an untrusted source are safe to load; a model with custom
+R layers needs `allow_code = TRUE` to store and `trusted = TRUE` to read
+back, and only your own data should be read that way.
+
+```{r}
+bytes  <- ggml_serialize_model(model)
+model4 <- ggml_unserialize_model(bytes, backend = "cpu")
+all.equal(ggml_predict(model4, x_val), ggml_predict(model, x_val))
 ```
 
 ### 1.6 Embedding as the first layer
@@ -280,6 +296,13 @@ model_tr <- tr$model()   # weights back into a model object
 tr$free()
 ```
 
+A trainer can be checkpointed: `$opt_state()` returns the optimizer state (step
+counter, learning rate, Adam moments) as a plain list of class
+`ggml_opt_state`, and `$set_opt_state()` puts it back into another trainer of
+the same architecture. Weights go through `ggml_save_model(tr$model(), ...)`, the
+state through `saveRDS()`; the run then continues as if it had not been
+interrupted. `ggml_fit()` has its own checkpointing, see section 3.3.
+
 With `ggml_trainer(loss_mask = )` the loss becomes a weighted MSE and
 `$step()` takes a `sample_weight`, so only the outputs whose label is known
 are trained — one action of a Q-network, say.
@@ -317,7 +340,11 @@ On a Vulkan device with fp16 support, matrix multiplies keep their tiles in
 f16 by default, so predictions carry a relative error around 1e-3 that depends
 on the batch size. `predict_precision = "f32"` makes every prediction match
 the CPU to about 1e-6; `matmul_precision` does the same for one
-`ggml_predict()` or `$predict()` call. Training is unaffected.
+`ggml_predict()` or `$predict()` call. Training is unaffected by these.
+
+`train_precision = "f32"` is the same switch for training: the matrix multiplies
+and flash attention of the training graph run in f32, which is more accurate on
+an fp16 Vulkan device and slower. The CPU computes in f32 either way.
 
 ```{r}
 model_wd <- ggml_model_sequential() |>
@@ -599,6 +626,10 @@ model_cb <- ggml_fit(model_cb, x_tr, y_tr,
                      verbose          = 0L)
 ```
 
+With `restore_best_weights = TRUE` the weights of the best epoch are put back
+when training stops, not those of the last one:
+`ggml_callback_early_stopping(patience = 15L, restore_best_weights = TRUE)`.
+
 ### 3.2 Learning-rate schedulers
 
 ```{r}
@@ -628,6 +659,99 @@ model_lr <- ggml_fit(model_lr, x_tr, y_tr,
                      callbacks        = list(cb_cosine),
                      verbose          = 0L)
 ```
+
+The schedules of `dials::rate_schedule()` are also available as callbacks,
+each starting from the learning rate the fit starts with:
+`ggml_schedule_decay_time(decay)` (`lr = initial / (1 + decay * e)`),
+`ggml_schedule_decay_expo(decay)` (`lr = initial * exp(-decay * e)`) and
+`ggml_schedule_cyclic(largest, step_size)` (triangular between `initial` and
+`largest`).
+
+```{r}
+cb_expo <- ggml_schedule_decay_expo(decay = 0.05)
+```
+
+### 3.3 Checkpoints and resuming
+
+`ggml_callback_model_checkpoint()` writes the model during training: every
+`every_n_epochs` epochs (default 1), or only when `monitor` improves
+(`save_best_only = TRUE`, needs validation data). The file is a
+`ggml_serialize_model()` file that also holds the epoch, the history, the
+optimizer state and the state of the other callbacks. `"{epoch}"` in the file
+name is replaced by the epoch; `keep` limits how many files stay.
+
+```{r}
+ck_path <- file.path(tempdir(), "ck_{epoch:03d}.bin")
+cb_ck   <- ggml_callback_model_checkpoint(ck_path, keep = 1L, verbose = FALSE)
+
+model_ck <- ggml_model_sequential() |>
+  ggml_layer_dense(32L, activation = "relu", input_shape = 4L) |>
+  ggml_layer_dense(3L,  activation = "softmax") |>
+  ggml_compile(optimizer = "adam", loss = "categorical_crossentropy")
+
+model_ck <- ggml_fit(model_ck, x_tr, y_tr, epochs = 10L, batch_size = 32L,
+                     validation_split = 0.1, callbacks = list(cb_ck),
+                     verbose = 0L)
+cb_ck$files()
+```
+
+An interrupted run continues from such a file with `ggml_fit(resume = )`: pass
+the same callbacks and data and `epochs` as the *total* (here 20, of which 10
+are done), and the weights, Adam state, history, callback states, RNG and data
+order are restored. On the CPU the result is bit-identical to a run that was
+never interrupted. Read a checkpoint as a model with
+`ggml_unserialize_model(readBin(path, "raw", file.size(path)))`.
+
+```{r}
+model_res <- ggml_model_sequential() |>
+  ggml_layer_dense(32L, activation = "relu", input_shape = 4L) |>
+  ggml_layer_dense(3L,  activation = "softmax") |>
+  ggml_compile(optimizer = "adam", loss = "categorical_crossentropy")
+
+model_res <- ggml_fit(model_res, x_tr, y_tr, epochs = 20L, batch_size = 32L,
+                      validation_split = 0.1, callbacks = list(cb_ck),
+                      resume = cb_ck$files()[1], verbose = 0L)
+```
+
+Batch-norm running statistics are calibrated at the end of `ggml_fit()`, so a
+mid-training checkpoint holds the previous calibration; resuming is unaffected,
+but recalibrate before predicting from one.
+
+### 3.4 Cost tracking
+
+`ggml_callback_cost_tracker()` records the time and the parameter count of a
+fit: `tracker$history()` per epoch and `tracker$summary()` for the run.
+
+```{r}
+tracker  <- ggml_callback_cost_tracker(verbose = FALSE)
+model_ct <- ggml_model_sequential() |>
+  ggml_layer_dense(16L, activation = "relu", input_shape = 4L) |>
+  ggml_layer_dense(3L,  activation = "softmax") |>
+  ggml_compile(optimizer = "adam", loss = "categorical_crossentropy")
+model_ct <- ggml_fit(model_ct, x_tr, y_tr, epochs = 3L, batch_size = 32L,
+                     callbacks = list(tracker), verbose = 0L)
+tracker$summary()$n_params
+```
+
+### 3.5 Image augmentation
+
+For image models (`input_shape = c(H, W, C)`) `ggml_fit(augment = )` takes a
+function of an array `[N, H, W, C]` that returns one of the same shape; it is
+applied to the training data each epoch. Build it from `ggml_augment_flip()`,
+`ggml_augment_crop()` (random crop after padding) and `ggml_augment_rotate()`
+(multiples of 90 degrees), chained by `ggml_augmenter()`. Random numbers come
+from R's RNG, so `set.seed()` reproduces them.
+
+```{r}
+aug <- ggml_augmenter(
+  function(x) ggml_augment_crop(x, padding = 4L),
+  function(x) ggml_augment_flip(x)
+)
+imgs <- array(runif(4 * 8 * 8 * 3), c(4, 8, 8, 3))
+dim(aug(imgs))
+```
+
+Pass it as `ggml_fit(model, x, y, augment = aug)`.
 
 ---
 
