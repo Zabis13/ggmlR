@@ -17,14 +17,6 @@
 #extension GL_KHR_shader_subgroup_ballot : enable
 #endif
 
-#ifdef USE_SUBGROUP_NO_SHMEM
-#extension GL_KHR_shader_subgroup_basic : enable
-#extension GL_KHR_shader_subgroup_shuffle : enable
-#ifdef FLOAT16
-#extension GL_EXT_shader_subgroup_extended_types_float16 : enable
-#endif
-#endif
-
 #ifdef MUL_MAT_ID
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
@@ -104,7 +96,9 @@ layout (constant_id = 10) const uint WARP = 32;
 #endif
 
 // Shared memory cache
+#ifndef USE_SUBGROUP_NO_SHMEM
 shared block_a_cache buf_a[BM * BK_STEP];
+#endif
 shared block_b_cache buf_b[BN * BK_STEP];
 // Register cache
 block_a_cache cache_a[WMITER * TM];
@@ -115,7 +109,16 @@ block_b_cache cache_b;
 
 
 #include "mul_mm_id_funcs.glsl"
+#ifdef USE_SUBGROUP_NO_SHMEM
+// Reuse the exact K-quant unpacker with private storage for each invocation.
+#define buf_a cache_a
+#define block_a_to_shmem load_block_a
+#endif
 #include "mul_mmq_funcs.glsl"
+#ifdef USE_SUBGROUP_NO_SHMEM
+#undef block_a_to_shmem
+#undef buf_a
+#endif
 
 void main() {
 #ifdef MUL_MAT_ID
@@ -203,6 +206,7 @@ void main() {
     }
 
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
+#ifndef USE_SUBGROUP_NO_SHMEM
         [[unroll]] for (uint l = 0; loadc_a + l < BM; l += loadstride_a) {
             const uint buf_ib = loadc_a + l;
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;
@@ -212,6 +216,7 @@ void main() {
                 block_a_to_shmem(k_step * BM + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
             }
         }
+#endif
         [[unroll]] for (uint l = 0; loadc_b + l < BN; l += loadstride_b) {
             const uint buf_ib = loadc_b + l;
 
@@ -234,7 +239,7 @@ void main() {
         pos_b_ib += BK_STEP;
 
         for (uint k_step = 0; k_step < BK_STEP; k_step++) {
-            // Load from shared (or directly from global via shuffle) into cache
+            // Each private cache entry must contain the entire 32-value block.
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint cr = 0; cr < TM; cr++) {
                     const uint reg_ib = wsir * TM + cr;
@@ -242,7 +247,10 @@ void main() {
 
 #ifdef USE_SUBGROUP_NO_SHMEM
                     const uint ib = (pos_a_ib - BK_STEP + k_step) + buf_ib * p.stride_a / BK;
-                    block_a_to_registers_shuffle(reg_ib, ib, buf_ib % (BK / LOAD_VEC_A));
+                    const bool in_bounds = ir * BM + buf_ib < p.M && block + k_step * BK < end_k;
+                    [[unroll]] for (uint iqs = 0; iqs < 8 / QUANT_R_MMQ; ++iqs) {
+                        load_block_a(reg_ib, ib, iqs, in_bounds);
+                    }
 #else
                     block_a_to_registers(reg_ib, k_step * BM + buf_ib);
 #endif

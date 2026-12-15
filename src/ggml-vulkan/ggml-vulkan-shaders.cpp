@@ -821,11 +821,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        // ggmlR: our subgroup-shuffle MMQ for k-quants (mul_mmq.comp, no shmem
-        // round-trip for block_a) on coopmat1 devices too -- it was written for
-        // wave64 RDNA, which takes this branch. Registered under key.sg_shuffle
-        // next to the cm1 MMQ above; matmul.cpp picks it for wave64 and
-        // ne11 >= 512 and falls back to the cm1 MMQ otherwise (9.5-bench).
+        // Register direct-register MMQ alongside cm1 under the legacy sg_shuffle key.
         if (device->integer_dot_product && device->fp16 && device->subgroup_size == 64) {
             std::vector<vk_tile_config> tc_sg = {{s_warptile_mmq_int_k, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int_k, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int_k, l_mmq_wg_denoms, l_align}};
             auto const & sg_shuffle_create = [&](ggml_type type, const char * name, size_t len, const void * data) {
@@ -993,7 +989,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q5_k_q8_1", matmul_q5_k_q8_1_len, matmul_q5_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
                 sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q6_k_q8_1", matmul_q6_k_q8_1_len, matmul_q6_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
                 sg_create_mmq({GGML_TYPE_IQ3_S, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_iq3_s_q8_1", matmul_iq3_s_q8_1_len, matmul_iq3_s_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
-                // ggmlR: subgroup-shuffle MMQ for k-quants (no shmem round-trip for
+                // ggmlR: direct-register MMQ for k-quants (no shmem round-trip for
                 // block_a), wave64 only; picked via key.sg_shuffle in matmul.cpp.
                 if (device->subgroup_size == 64) {
                     sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_int_k, "matmul_q4_k_q8_1_no_shmem", matmul_q4_k_q8_1_no_shmem_len, matmul_q4_k_q8_1_no_shmem_data, sizeof(vk_mat_mat_push_constants), 3);

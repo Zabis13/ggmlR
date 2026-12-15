@@ -628,9 +628,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (!f16acc && !coopmat && !coopmat2 && !dot2 && (is_legacy_quant(tname) || is_k_quant(tname) || tname == "mxfp4" || tname == "iq3_s" || tname == "iq4_xs")) {
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
-            // ggmlR: subgroup-shuffle variant for k-quants avoids the shmem round-trip
-            // for block_a. Only Q4_K, Q5_K, Q6_K: BLOCK_SIZE <= wavefront-64 is
-            // guaranteed for these tile configs (selected via key.sg_shuffle).
+            // Direct-register K-quant variant, selected via the legacy sg_shuffle key.
             if (tname == "q4_k" || tname == "q5_k" || tname == "q6_k") {
                 string_to_spv(shader_name + "_" + tname + "_q8_1_no_shmem", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_NO_SHMEM", "1"}}), fp16, coopmat, coopmat2, f16acc);
             }

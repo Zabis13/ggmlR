@@ -433,8 +433,12 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
     const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
-    // ggmlR: subgroup-shuffle q8_1 MMQ for Q4_K/Q5_K/Q6_K on wavefront-64 devices (RDNA4 etc.)
-    const bool sg_shuffle = quantize_y && ctx->device->subgroup_size == 64 && ne11 >= 512 &&
+    // Keep the original pipeline key for the direct-register MMQ variant.
+    static const bool direct_mmq = [] {
+        const char * value = getenv("GGML_VK_MMQ_DIRECT");
+        return value && strcmp(value, "1") == 0;
+    }();
+    const bool sg_shuffle = direct_mmq && quantize_y && ctx->device->subgroup_size == 64 && ne11 >= 512 &&
                             (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
 
     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
@@ -463,6 +467,13 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
+    if (sg_shuffle && !qx_needs_dequant && pipeline && pipeline->name.find("_no_shmem") != std::string::npos) {
+        static const bool reported = [](const char * name) {
+            GGML_LOG_INFO("ggml_vulkan: direct MMQ selected %s\n", name);
+            return true;
+        }(pipeline->name.c_str());
+        (void) reported;
+    }
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
