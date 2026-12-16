@@ -15,9 +15,9 @@
 # rescued to the host, like a resident weight (.ag_register_resident_value),
 # and re-uploaded at the next device use.
 #
-# The registry holds the CORE of each buffer (pointers and value), not the
-# ag_buffer object the caller holds, so the finalizer of that object can still
-# run and free the device memory.
+# Each registered core has a weak reference to its wrapper. A device switch
+# roots all live wrappers together until every host value has been committed.
+# Ordinary collection and explicit free share the same native release path.
 
 .ag_buffer_reg <- new.env(parent = emptyenv())
 .ag_buffer_reg$items   <- new.env(parent = emptyenv())   # id -> core
@@ -86,8 +86,6 @@ ag_buffer <- function(rows, capacity, dtype = "f32") {
   core$ctx      <- NULL
   core$bbuf     <- NULL
   core$freed    <- FALSE
-  if (.ag_buffer_gpu()) .ag_buffer_alloc(core)
-  else core$data <- matrix(0, rows, capacity)
 
   buf <- new.env(parent = emptyenv())
   buf$core     <- core
@@ -95,7 +93,9 @@ ag_buffer <- function(rows, capacity, dtype = "f32") {
   buf$capacity <- capacity
   buf$dtype    <- dtype
   class(buf) <- "ag_buffer"
-  reg.finalizer(buf, function(b) .ag_buffer_collect(b$core), onexit = TRUE)
+  core$handle <- .Call("R_ag_buffer_handle", buf, .ag_buffer_finalize, PACKAGE = "ggmlR")
+  if (.ag_buffer_gpu()) .ag_buffer_alloc(core)
+  else core$data <- matrix(0, rows, capacity)
   buf
 }
 
@@ -507,10 +507,13 @@ print.ag_buffer <- function(x, ...) {
     stop(sprintf("ag_buffer: the device could not allocate %.1f MB", bytes / 1024^2),
          call. = FALSE)
   }
-  core$ctx <- ctx; core$bbuf <- bbuf; core$ptr <- ptr
-  # a new allocation, even at a reused address, must re-record captures
-  core$gen <- core$gen + 1L
-  .ag_buffer_reg$items[[core$id]] <- core
+  suspendInterrupts({
+    .Call("R_ag_buffer_activate", core$handle, PACKAGE = "ggmlR")
+    core$ctx <- ctx; core$bbuf <- bbuf; core$ptr <- ptr
+    # a new allocation, even at a reused address, must re-record captures
+    core$gen <- core$gen + 1L
+    .ag_buffer_reg$items[[core$id]] <- core
+  })
 
   step <- max(1L, .ag_buffer_chunk_elems %/% core$rows)
   for (start in seq(0L, core$capacity - 1L, by = step)) {
@@ -545,14 +548,16 @@ print.ag_buffer <- function(x, ...) {
     k <- min(step, core$capacity - start)
     data[, start + seq_len(k)] <- .ag_buffer_download(core, start, k)
   }
-  .ag_buffer_free_device(core)
-  core$data <- data
+  suspendInterrupts({
+    .ag_buffer_free_device(core)
+    core$data <- data
+  })
   invisible(core)
 }
 
-.ag_buffer_free_device <- function(core) {
-  if (!is.null(core$bbuf)) tryCatch(ggml_backend_buffer_free(core$bbuf), error = function(e) NULL)
-  if (!is.null(core$ctx)) tryCatch(ggml_free(core$ctx), error = function(e) NULL)
+.ag_buffer_free_device <- function(core, release = FALSE) {
+  .Call("R_ag_buffer_finish", core$handle, core$bbuf, core$ctx, core$ptr,
+        release, PACKAGE = "ggmlR")
   core$bbuf <- core$ctx <- core$ptr <- NULL
   if (exists(core$id, envir = .ag_buffer_reg$items, inherits = FALSE))
     rm(list = core$id, envir = .ag_buffer_reg$items)
@@ -561,32 +566,51 @@ print.ag_buffer <- function(x, ...) {
 
 .ag_buffer_release <- function(core) {
   if (isTRUE(core$freed)) return(invisible(NULL))
-  .ag_buffer_free_device(core)
-  core$data <- NULL
-  core$freed <- TRUE
+  suspendInterrupts({
+    .ag_buffer_free_device(core, release = TRUE)
+    core$data <- NULL
+    core$freed <- TRUE
+  })
   invisible(NULL)
 }
 
-# Called by .ag_residency_reset() before the persistent pool and the backend
-# are freed: every device-resident buffer moves its value to the host.
+.ag_buffer_pinned <- function(core) {
+  .Call("R_ag_buffer_pinned", core$handle, PACKAGE = "ggmlR")
+}
+
+# The snapshot holds cores only. Entries can disappear during its construction.
+# C roots every surviving wrapper before invoking the transfer callback and
+# drops the roots on return or error, including a failed multi-chunk download.
 .ag_buffer_rescue_all <- function() {
-  # collected buffers are not rescued: the queue is empty by now, free them
   .ag_buffer_reap()
-  for (id in ls(.ag_buffer_reg$items, all.names = TRUE)) {
-    core <- .ag_buffer_reg$items[[id]]
-    # Not swallowed: the backend is freed next, and the value with it.
-    tryCatch(.ag_buffer_on_host(core), error = function(e)
-      stop("ag_buffer: could not move a buffer to the host before the device ",
-           "was released, so the switch is aborted: ", conditionMessage(e), call. = FALSE))
-  }
+  items <- .ag_buffer_reg$items
+  ids <- ls(items, all.names = TRUE)
+  if (!length(ids)) return(invisible(NULL))
+  cores <- Filter(Negate(is.null), lapply(ids, function(id) items[[id]]))
+  on.exit(.ag_buffer_reap(), add = TRUE)
+  .Call("R_ag_buffer_rescue", lapply(cores, function(core) core$handle),
+        function(live) {
+          for (i in which(live)) {
+            tryCatch(.ag_buffer_on_host(cores[[i]]), error = function(e)
+              stop("ag_buffer: could not move a buffer to the host before the device ",
+                   "was released, so the switch is aborted: ", conditionMessage(e),
+                   call. = FALSE))
+          }
+        }, PACKAGE = "ggmlR")
+  .ag_buffer_reap()
+  if (length(items))
+    stop("ag_buffer: device buffers remain after transfer, switch aborted", call. = FALSE)
   invisible(NULL)
 }
 
-# Finalizer. A node still queued may read the buffer (a result of ag_get_rows()
+.ag_buffer_finalize <- function(buf) .ag_buffer_collect(buf$core)
+
+# A pending finalizer must not release a pinned buffer. Rescue reaps it on
+# exit, including errors. A queued node may also read it (ag_get_rows()
 # keeps the buffer alive, so this is the fallback for a node whose result was
 # dropped too): then the memory waits in `orphans` until the queue has run.
 .ag_buffer_collect <- function(core) {
-  if (!is.null(core$ptr) && .ag_defer_len()) {
+  if (.ag_buffer_pinned(core) || (!is.null(core$ptr) && .ag_defer_len())) {
     .ag_buffer_reg$orphans[[core$id]] <- core
     return(invisible(NULL))
   }
@@ -600,6 +624,7 @@ print.ag_buffer <- function(x, ...) {
   ids <- ls(.ag_buffer_reg$orphans, all.names = TRUE)
   if (!length(ids) || .ag_defer_len()) return(invisible(NULL))
   for (id in ids) {
+    if (.ag_buffer_pinned(.ag_buffer_reg$orphans[[id]])) next
     .ag_buffer_release(.ag_buffer_reg$orphans[[id]])
     rm(list = id, envir = .ag_buffer_reg$orphans)
   }

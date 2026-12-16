@@ -1214,3 +1214,107 @@ SEXP R_ggml_backend_meta_device(SEXP devs_list, SEXP fn, SEXP env) {
     UNPROTECT(2);
     return dev_xp;
 }
+
+// ag_buffer lifetime. The handle owns no native allocation. Its tag is the
+// wrapper's weak reference and its private raw storage survives finalization
+// of the weak key. Only the R thread can change these two bytes.
+enum { AG_HOST, AG_DEVICE, AG_RELEASED };
+enum { AG_LOCATION, AG_PINNED, AG_STATE_SIZE };
+
+static Rbyte * ag_buffer_state(SEXP handle) {
+    if (TYPEOF(handle) != EXTPTRSXP ||
+        TYPEOF(R_ExternalPtrTag(handle)) != WEAKREFSXP)
+        Rf_error("Invalid ag_buffer handle");
+    SEXP state = R_ExternalPtrProtected(handle);
+    if (TYPEOF(state) != RAWSXP || XLENGTH(state) != AG_STATE_SIZE)
+        Rf_error("Invalid ag_buffer state");
+    return RAW(state);
+}
+
+SEXP R_ag_buffer_handle(SEXP owner, SEXP finalizer) {
+    SEXP state = PROTECT(Rf_allocVector(RAWSXP, AG_STATE_SIZE));
+    RAW(state)[AG_LOCATION] = AG_HOST;
+    RAW(state)[AG_PINNED] = 0;
+    SEXP weak = PROTECT(R_MakeWeakRef(owner, R_NilValue, finalizer, TRUE));
+    SEXP handle = PROTECT(R_MakeExternalPtr(NULL, weak, state));
+    UNPROTECT(3);
+    return handle;
+}
+
+SEXP R_ag_buffer_activate(SEXP handle) {
+    Rbyte * state = ag_buffer_state(handle);
+    if (state[AG_LOCATION] != AG_HOST || state[AG_PINNED])
+        Rf_error("ag_buffer: cannot activate this buffer");
+    state[AG_LOCATION] = AG_DEVICE;
+    return R_NilValue;
+}
+
+SEXP R_ag_buffer_pinned(SEXP handle) {
+    return Rf_ScalarLogical(ag_buffer_state(handle)[AG_PINNED]);
+}
+
+// All paths (host transfer, explicit free, wrapper finalizer) converge here.
+// Validate before committing. No allocating R calls between the state change
+// and destruction. Clear the aliases used by the generic C finalizers too.
+SEXP R_ag_buffer_finish(SEXP handle, SEXP buf, SEXP ctx, SEXP tensor, SEXP release) {
+    Rbyte * state = ag_buffer_state(handle);
+    const int final = Rf_asLogical(release);
+    if (state[AG_LOCATION] == AG_RELEASED) return R_NilValue;
+    if (final && state[AG_PINNED])
+        Rf_error("ag_buffer: cannot free a buffer during transfer");
+    if (state[AG_LOCATION] == AG_DEVICE) {
+        ggml_backend_buffer_t b = r_ptr_freeable(buf, "buffer");
+        struct ggml_context * c = (struct ggml_context *) r_ptr_freeable(ctx, "context");
+        (void) r_ptr_freeable(tensor, "tensor");
+        state[AG_LOCATION] = final ? AG_RELEASED : AG_HOST;
+        R_ClearExternalPtr(tensor);
+        R_ClearExternalPtr(buf);
+        R_ClearExternalPtr(ctx);
+        if (b) ggml_backend_buffer_free(b);
+        if (c) ggml_free(c);
+    } else if (final) {
+        state[AG_LOCATION] = AG_RELEASED;
+    }
+    return R_NilValue;
+}
+
+struct ag_rescue {
+    SEXP handles, owners, live, call;
+};
+
+static SEXP ag_rescue_run(void * data) {
+    struct ag_rescue * r = (struct ag_rescue *) data;
+    for (R_xlen_t i = 0; i < XLENGTH(r->handles); ++i) {
+        SEXP h = VECTOR_ELT(r->handles, i);
+        Rbyte * state = ag_buffer_state(h);
+        if (state[AG_PINNED]) Rf_error("ag_buffer: nested device switch");
+        SEXP owner = R_WeakRefKey(R_ExternalPtrTag(h));
+        SET_VECTOR_ELT(r->owners, i, owner);
+        LOGICAL(r->live)[i] = owner != R_NilValue && state[AG_LOCATION] == AG_DEVICE;
+        if (LOGICAL(r->live)[i]) state[AG_PINNED] = 1;
+    }
+    return Rf_eval(r->call, R_GlobalEnv);
+}
+
+static void ag_rescue_cleanup(void * data) {
+    struct ag_rescue * r = (struct ag_rescue *) data;
+    for (R_xlen_t i = 0; i < XLENGTH(r->handles); ++i) {
+        if (VECTOR_ELT(r->owners, i) != R_NilValue)
+            ag_buffer_state(VECTOR_ELT(r->handles, i))[AG_PINNED] = 0;
+    }
+}
+
+SEXP R_ag_buffer_rescue(SEXP handles, SEXP transfer) {
+    if (TYPEOF(handles) != VECSXP || TYPEOF(transfer) != CLOSXP)
+        Rf_error("Invalid ag_buffer rescue arguments");
+    const R_xlen_t n = XLENGTH(handles);
+    SEXP owners = PROTECT(Rf_allocVector(VECSXP, n));
+    SEXP live = PROTECT(Rf_allocVector(LGLSXP, n));
+    SEXP call = PROTECT(Rf_lang2(transfer, live));
+    struct ag_rescue r = { handles, owners, live, call };
+    // Only the mask reaches R. A captured traceback cannot retain the owners.
+    // On non-local exit R restores the protection stack after cleanup.
+    R_ExecWithCleanup(ag_rescue_run, &r, ag_rescue_cleanup, &r);
+    UNPROTECT(3);
+    return R_NilValue;
+}

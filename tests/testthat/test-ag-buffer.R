@@ -400,3 +400,100 @@ test_that("via_host on the CPU only: default error, allow copies, same contract"
   expect_equal(ag_buffer_read(buf), cbind(0, matrix(1:4 + 0, 2, 2), 0))
   ag_buffer_free(buf)
 })
+
+test_that("a switch pins the entire buffer snapshot through the last host commit", {
+  skip_if_no_gpu_buf()
+  on.exit(ag_device("cpu"), add = TRUE)
+  download <- ggmlR:::.ag_buffer_download
+  pinned <- ggmlR:::.ag_buffer_pinned
+  s <- new.env(parent = emptyenv())
+  checkpoint <- function(at) {
+    if (s$point != at) return()
+    s$owners <- NULL
+    invisible(gc())
+    s$hits <- s$hits + 1L
+    stopifnot(all(vapply(s$cores, pinned, logical(1))),
+              !any(vapply(s$cores, function(x) x$freed, logical(1))))
+  }
+  local_mocked_bindings(
+    .ag_buffer_chunk_elems = 8L,
+    .ag_buffer_download = function(core, col_offset, k) {
+      if (!core$id %in% s$ids) return(download(core, col_offset, k))
+      stopifnot(k == 1L)
+      checkpoint(if (col_offset == 0L) "start" else "middle")
+      value <- download(core, col_offset, k)
+      if (col_offset == 1L) checkpoint("end")
+      value
+    }, .package = "ggmlR")
+  for (point in c("start", "middle", "end")) {
+    ag_device("gpu")
+    s$point <- point
+    s$hits <- 0L
+    s$owners <- list(ag_buffer(8L, 2L), ag_batch_norm(8L))
+    s$cores <- list(s$owners[[1L]]$core, s$owners[[2L]]$stats$core)
+    s$ids <- vapply(s$cores, function(x) x$id, character(1))
+    ag_device("cpu")
+    expect_identical(s$hits, 2L)
+    expect_false(any(vapply(s$cores, pinned, logical(1))))
+    invisible(gc())
+    expect_true(all(vapply(s$cores, function(x) x$freed && is.null(x$ptr), logical(1))))
+  }
+})
+
+test_that("an interrupted rescue unpins every owner and permits a retry", {
+  skip_if_no_gpu_buf()
+  ag_device("gpu")
+  on.exit(ag_device("cpu"), add = TRUE)
+  download <- ggmlR:::.ag_buffer_download
+  pinned <- ggmlR:::.ag_buffer_pinned
+  a <- ag_buffer(2L, 2L)
+  b <- ag_buffer(2L, 2L)
+  cores <- list(a$core, b$core)
+  x <- matrix(as.double(1:4), 2L)
+  ag_buffer_write(a, x, 0L)
+  ag_buffer_write(b, x, 0L)
+  fail <- TRUE
+  local_mocked_bindings(
+    .ag_buffer_chunk_elems = 2L,
+    .ag_buffer_download = function(core, col_offset, k) {
+      if (fail && col_offset == 1L && (identical(core, cores[[1L]]) ||
+                                       identical(core, cores[[2L]]))) {
+        fail <<- FALSE
+        stop("injected read failure")
+      }
+      download(core, col_offset, k)
+    }, .package = "ggmlR")
+  expect_error(ag_device("cpu"), "injected read failure")
+  expect_false(any(vapply(cores, pinned, logical(1))))
+  expect_true(all(vapply(cores, function(z) !is.null(z$ptr) && is.null(z$data), logical(1))))
+  b <- NULL
+  invisible(gc())
+  expect_true(cores[[2L]]$freed)
+  ag_device("cpu")
+  expect_identical(ag_buffer_read(a), x)
+  ag_buffer_free(a)
+})
+
+test_that("a pending finalizer defers release until transfer cleanup", {
+  skip_if_no_gpu_buf()
+  ag_device("gpu")
+  on.exit(ag_device("cpu"), add = TRUE)
+  buf <- ag_buffer(2L, 2L)
+  target <- buf$core
+  download <- ggmlR:::.ag_buffer_download
+  local_mocked_bindings(
+    .ag_buffer_download = function(core, col_offset, k) {
+      if (identical(core, target)) {
+        ggmlR:::.ag_buffer_collect(core)
+        ggmlR:::.ag_buffer_reap()
+        stopifnot(!core$freed, !is.null(core$ptr),
+                  identical(ggmlR:::.ag_buffer_reg$orphans[[core$id]], core))
+      }
+      download(core, col_offset, k)
+    }, .package = "ggmlR")
+  ag_device("cpu")
+  expect_true(target$freed)
+  expect_null(ggmlR:::.ag_buffer_reg$orphans[[target$id]])
+  expect_null(target$ptr)
+  ag_buffer_free(buf)
+})

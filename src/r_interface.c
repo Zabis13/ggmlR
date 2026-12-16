@@ -255,6 +255,11 @@ extern SEXP R_onnx_device_info(SEXP);
 extern SEXP R_ggml_backend_tensor_set_async(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP R_ggml_backend_tensor_get_async(SEXP, SEXP, SEXP, SEXP);
 extern SEXP R_ggml_backend_tensor_copy_async(SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ag_buffer_handle(SEXP, SEXP);
+extern SEXP R_ag_buffer_activate(SEXP);
+extern SEXP R_ag_buffer_pinned(SEXP);
+extern SEXP R_ag_buffer_finish(SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP R_ag_buffer_rescue(SEXP, SEXP);
 extern SEXP R_ag_buffer_copy_cols(SEXP, SEXP, SEXP, SEXP, SEXP);
 // Buffer management
 extern SEXP R_ggml_backend_buffer_clear(SEXP, SEXP);
@@ -511,14 +516,16 @@ SEXP R_ggml_init(SEXP mem_size, SEXP no_alloc) {
         .no_alloc = no_alloc_flag,
     };
 
+    // Prepare the GC owner before acquiring native memory.
+    SEXP ptr = PROTECT(R_MakeExternalPtr(NULL, R_NilValue, R_NilValue));
+    R_RegisterCFinalizerEx(ptr, r_ggml_ctx_finalizer, TRUE);
     struct ggml_context * ctx = ggml_init(params);
+    R_SetExternalPtrAddr(ptr, ctx);
 
     if (ctx == NULL) {
         error("Failed to initialize GGML context");
     }
 
-    SEXP ptr = PROTECT(R_MakeExternalPtr(ctx, R_NilValue, R_NilValue));
-    R_RegisterCFinalizerEx(ptr, r_ggml_ctx_finalizer, TRUE);
     UNPROTECT(1);
     return ptr;
 }
@@ -2059,6 +2066,11 @@ static const R_CallMethodDef CallEntries[] = {
     {"R_ggml_backend_tensor_set_async",         (DL_FUNC) &R_ggml_backend_tensor_set_async,          5},
     {"R_ggml_backend_tensor_get_async",         (DL_FUNC) &R_ggml_backend_tensor_get_async,          4},
     {"R_ggml_backend_tensor_copy_async",        (DL_FUNC) &R_ggml_backend_tensor_copy_async,         4},
+    {"R_ag_buffer_handle",     (DL_FUNC) &R_ag_buffer_handle,     2},
+    {"R_ag_buffer_activate",   (DL_FUNC) &R_ag_buffer_activate,   1},
+    {"R_ag_buffer_pinned",     (DL_FUNC) &R_ag_buffer_pinned,     1},
+    {"R_ag_buffer_finish",     (DL_FUNC) &R_ag_buffer_finish,     5},
+    {"R_ag_buffer_rescue",     (DL_FUNC) &R_ag_buffer_rescue,     2},
     {"R_ag_buffer_copy_cols",                   (DL_FUNC) &R_ag_buffer_copy_cols,                    5},
     {"R_ggml_backend_buffer_clear",             (DL_FUNC) &R_ggml_backend_buffer_clear,              2},
     {"R_ggml_backend_buffer_set_usage",         (DL_FUNC) &R_ggml_backend_buffer_set_usage,          2},

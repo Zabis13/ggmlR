@@ -2702,7 +2702,11 @@ SEXP R_ggml_backend_alloc_ctx_tensors(SEXP ctx_ptr, SEXP backend_ptr) {
         return R_NilValue;
     }
 
+    // Register the owner before allocation. The tag keeps the backend alive.
+    SEXP ptr = PROTECT(R_MakeExternalPtr(NULL, backend_ptr, R_NilValue));
+    R_RegisterCFinalizerEx(ptr, r_ggml_backend_buffer_finalizer, TRUE);
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    R_SetExternalPtrAddr(ptr, buffer);
 
     if (buffer == NULL) {
         error("Failed to allocate context tensors (out of device memory?)");
@@ -2721,11 +2725,6 @@ SEXP R_ggml_backend_alloc_ctx_tensors(SEXP ctx_ptr, SEXP backend_ptr) {
                   t->name[0] ? t->name : "<unnamed>");
         }
     }
-
-    // Keep the backend reachable via the tag so its finalizer cannot fire
-    // before the buffer's (GPU buffer_free may dereference the backend).
-    SEXP ptr = PROTECT(R_MakeExternalPtr(buffer, backend_ptr, R_NilValue));
-    R_RegisterCFinalizerEx(ptr, r_ggml_backend_buffer_finalizer, TRUE);
 
     // Anchor the buffer to the context that owns the tensors living inside it.
     //
