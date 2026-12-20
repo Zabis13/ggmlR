@@ -16,6 +16,14 @@ static constexpr uint32_t OpCodeMask     = 0xffff;
 static constexpr uint32_t WordCountShift = 16;
 
 static constexpr uint32_t OpExtension       = 10;
+static constexpr uint32_t OpExtInst         = 12;
+static constexpr uint32_t OpDecorate        = 71;
+static constexpr uint32_t OpFAdd            = 129;
+static constexpr uint32_t OpFSub            = 131;
+static constexpr uint32_t OpFMul            = 133;
+static constexpr uint32_t OpFDiv            = 136;
+static constexpr uint32_t DecorationRelaxedPrecision = 0;
+static constexpr uint32_t DecorationNoContraction = 42;
 static constexpr uint32_t OpEntryPoint      = 15;
 static constexpr uint32_t OpExecutionMode   = 16;
 static constexpr uint32_t OpCapability      = 17;

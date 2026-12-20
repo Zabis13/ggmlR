@@ -151,6 +151,7 @@ r_ggml_io.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface_graph.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface_vulkan.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
+r_interface_vulkan.o: PKG_CFLAGS += @ATAN2_CFLAGS@
 r_interface_scheduler.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface_opt.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface_backend.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL

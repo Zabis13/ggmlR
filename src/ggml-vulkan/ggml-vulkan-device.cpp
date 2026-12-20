@@ -1020,6 +1020,8 @@ struct vk_device_struct {
     bool uma;
     bool prefer_host_memory;
     bool float_controls_rte_fp16;
+    bool float_controls_rte_fp32;
+    bool atan2_spirv_verified = false;
     bool float_controls_denorm_preserve_fp16;
     bool subgroup_basic;
     bool subgroup_arithmetic;
@@ -1241,6 +1243,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rel_pos_bias_f32;
 
     vk_pipeline pipeline_umap_sgd;
+    vk_pipeline pipeline_atan2_f32;
     vk_pipeline pipeline_pairwise_dist;
     vk_pipeline pipeline_roi_align;
     vk_pipeline pipeline_qmatmul_i32;
@@ -3848,6 +3851,34 @@ static bool ggml_vk_roll_bk_loop(const uint32_t * code, size_t word_count, std::
     return true;
 }
 
+// Check the module submitted to vkCreateShaderModule, including the RTE32
+// execution mode inserted below. Decorations precede all function bodies.
+static bool ggml_vk_atan2_fp_contract(const uint32_t * w, size_t n) {
+    if (n < 5) return false;
+    std::vector<bool> precise(w[3], false);
+    bool rte32 = false, arithmetic = false;
+    for (size_t i = 5; i < n; ) {
+        const uint32_t len = w[i] >> spv::WordCountShift;
+        const uint32_t op = w[i] & spv::OpCodeMask;
+        if (len == 0 || len > n - i) return false;
+        if (op == spv::OpExecutionMode && len == 4 &&
+            w[i+2] == spv::ExecutionModeRoundingModeRTE && w[i+3] == 32) rte32 = true;
+        if (op == spv::OpDecorate && len >= 3) {
+            if (w[i+2] == spv::DecorationRelaxedPrecision) return false;
+            if (w[i+2] == spv::DecorationNoContraction && w[i+1] < precise.size())
+                precise[w[i+1]] = true;
+        }
+        // GLSL.std.450 instruction 50 is Fma. No float division is allowed.
+        if (op == spv::OpFDiv || (op == spv::OpExtInst && len >= 5 && w[i+4] == 50)) return false;
+        if (op == spv::OpFAdd || op == spv::OpFSub || op == spv::OpFMul) {
+            if (len < 3 || w[i+2] >= precise.size() || !precise[w[i+2]]) return false;
+            arithmetic = true;
+        }
+        i += len;
+    }
+    return rte32 && arithmetic;
+}
+
 static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipeline, size_t spv_size, const void* spv_data, const std::string entrypoint,
                                          uint32_t parameter_count, std::array<uint32_t, 3> wg_denoms, std::vector<uint32_t> specialization_constants,
                                          bool disable_robustness, bool require_full_subgroups, uint32_t required_subgroup_size) {
@@ -3860,10 +3891,13 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 
     vk::ShaderModuleCreateInfo shader_module_create_info({}, spv_size, reinterpret_cast<const uint32_t *>(spv_data));
 
-    // Patch SPIR-V to enable supported FP16 float controls, avoiding the need
-    // for separate shader variants.
+    // atan2_f32 uses only FP32 and requires explicit round-to-nearest-even.
+    // Keep the existing FP16 controls unchanged for all other shaders.
+    const bool atan2_f32 = pipeline == device->pipeline_atan2_f32;
+    const bool rte = atan2_f32 ? device->float_controls_rte_fp32 : device->float_controls_rte_fp16;
+    const bool preserve16 = !atan2_f32 && device->float_controls_denorm_preserve_fp16;
     std::vector<uint32_t> spirv;
-    if (device->float_controls_rte_fp16 || device->float_controls_denorm_preserve_fp16) {
+    if (rte || preserve16) {
         const uint32_t* spv_words = reinterpret_cast<const uint32_t *>(spv_data);
         size_t word_count = spv_size / sizeof(uint32_t);
         spirv.assign(spv_words, spv_words + word_count);
@@ -3900,13 +3934,12 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 
         // Insert from latest position first so earlier indices stay valid.
 
-        if (device->float_controls_rte_fp16) {
-            // OpExecutionMode %entrypoint RoundingModeRTE 16
-            uint32_t exec_mode[] = { (4u << spv::WordCountShift) | spv::OpExecutionMode, entry_point_id, spv::ExecutionModeRoundingModeRTE, 16 };
+        if (rte) {
+            uint32_t exec_mode[] = { (4u << spv::WordCountShift) | spv::OpExecutionMode, entry_point_id, spv::ExecutionModeRoundingModeRTE, atan2_f32 ? 32u : 16u };
             spirv.insert(spirv.begin() + exec_insert_pos, std::begin(exec_mode), std::end(exec_mode));
         }
 
-        if (device->float_controls_denorm_preserve_fp16) {
+        if (preserve16) {
             // OpExecutionMode %entrypoint DenormPreserve 16
             uint32_t exec_mode[] = { (4u << spv::WordCountShift) | spv::OpExecutionMode, entry_point_id, spv::ExecutionModeDenormPreserve, 16 };
             spirv.insert(spirv.begin() + exec_insert_pos, std::begin(exec_mode), std::end(exec_mode));
@@ -3920,13 +3953,13 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         memcpy(&extension[1], ext_str, sizeof(ext_str));
         spirv.insert(spirv.begin() + ext_insert_pos, extension.begin(), extension.end());
 
-        if (device->float_controls_rte_fp16) {
+        if (rte) {
             // OpCapability RoundingModeRTE
             uint32_t capability[] = { (2u << spv::WordCountShift) | spv::OpCapability, spv::CapabilityRoundingModeRTE };
             spirv.insert(spirv.begin() + cap_insert_pos, std::begin(capability), std::end(capability));
         }
 
-        if (device->float_controls_denorm_preserve_fp16) {
+        if (preserve16) {
             // OpCapability DenormPreserve
             uint32_t capability[] = { (2u << spv::WordCountShift) | spv::OpCapability, spv::CapabilityDenormPreserve };
             spirv.insert(spirv.begin() + cap_insert_pos, std::begin(capability), std::end(capability));
@@ -3963,6 +3996,10 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     }
 #endif
 
+    if (atan2_f32) {
+        device->atan2_spirv_verified = ggml_vk_atan2_fp_contract(
+            shader_module_create_info.pCode, shader_module_create_info.codeSize / sizeof(uint32_t));
+    }
     try {
         pipeline->shader_module = device->device.createShaderModule(shader_module_create_info);
     } catch (const vk::SystemError& e) {

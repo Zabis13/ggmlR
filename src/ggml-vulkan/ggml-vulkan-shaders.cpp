@@ -1911,6 +1911,9 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // UMAP SGD layout step: 3 buffers (coords rw, edges, weights), one thread
     // per edge. wg_denoms.x = local_size_x in umap_sgd.comp (256).
     ggml_vk_create_pipeline(device, device->pipeline_umap_sgd, "umap_sgd", umap_sgd_len, umap_sgd_data, "main", 3, sizeof(vk_op_umap_sgd_push_constants), {256, 1, 1}, {}, 1);
+    if (device->float_controls_rte_fp32) {
+        ggml_vk_create_pipeline(device, device->pipeline_atan2_f32, "atan2_f32", atan2_f32_len, atan2_f32_data, "main", 3, sizeof(uint32_t), {128, 1, 1}, {}, 1);
+    }
 
     // Pairwise squared-distance matrix: 2 buffers (X in, D2 out), one thread per
     // output cell, tiled 32x32 with shared-memory staging. wg_denoms = local_size
@@ -3011,6 +3014,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device->shader_core_count = 0;
         }
         device->float_controls_rte_fp16 = vk12_props.shaderRoundingModeRTEFloat16;
+        device->float_controls_rte_fp32 = vk12_props.shaderRoundingModeRTEFloat32;
         device->float_controls_denorm_preserve_fp16 = vk12_props.shaderDenormPreserveFloat16;
 
         device->subgroup_basic = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&

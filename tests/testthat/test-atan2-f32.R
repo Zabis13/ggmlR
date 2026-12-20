@@ -1,0 +1,22 @@
+test_that("atan2_f32 has a CPU path and a stable binary32 axis convention", {
+  f <- function(x) writeBin(as.double(x), raw(), size = 4L)
+  y <- c(0, -0, 0, -0, -0, 0, Inf, -Inf)
+  x <- c(-1, -1, 1, 1, 0, -0, 1, 1)
+  expect_identical(ggml_atan2_f32(f(y), f(x)), f(c(pi, pi, 0, 0, 0, 0, pi/2, -pi/2)))
+  expect_identical(ggml_atan2_f32(raw(), raw()), raw())
+  expect_error(ggml_atan2_f32(raw(3), raw(3)), "binary32")
+  expect_error(ggml_atan2_f32(1:2, 1), "equal-length")
+  expect_error(ggml_atan2_f32(raw(4), 1), "numeric")
+  t <- seq(-pi, pi, length.out = 16385)
+  expect_lt(max(abs(ggml_atan2_f32(sin(t), cos(t)) - t)), 4e-5)
+})
+
+test_that("atan2_f32 agrees bit for bit on Vulkan, including a partial workgroup", {
+  skip_if_no_gpu("atan2_f32 requires a Vulkan device")
+  be <- ggml_vulkan_init(0L)
+  on.exit(ggml_vulkan_free(be), add = TRUE)
+  f <- function(x) writeBin(as.double(x), raw(), size = 4L)
+  y <- f(c(0, -0, Inf, -Inf, NaN, 2^-149, -2^-149, seq(-1, 1, length.out = 8193)))
+  x <- f(c(-1, -1, Inf, Inf, 0, 2^-148, -2^-148, rep(1, 8193)))
+  expect_identical(ggml_atan2_f32(y, x, be), ggml_atan2_f32(y, x))
+})

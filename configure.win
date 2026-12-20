@@ -406,6 +406,12 @@ if [ "$USE_VULKAN" = "yes" ]; then
   echo "Vulkan backend enabled with $SHADER_COUNT shaders"
 fi
 
+# Disable contraction only in the translation unit that uses ggmlr_atan2.h.
+ATAN2_CFLAGS=""
+if printf 'int x;\n' | ${CC:-gcc} -ffp-contract=off -fno-fast-math -x c -c -o /dev/null - 2>/dev/null; then
+  ATAN2_CFLAGS="-ffp-contract=off -fno-fast-math"
+fi
+
 # Generate Makevars.win from template
 echo "Generating src/Makevars.win..."
 
@@ -413,6 +419,7 @@ sed \
   -e "s|@VULKAN_CPPFLAGS@|$VULKAN_CPPFLAGS|g" \
   -e "s|@VULKAN_LIBS@|$VULKAN_LIBS|g" \
   -e "s|@VULKAN_OBJECTS@|$VULKAN_OBJECTS|g" \
+  -e "s|@ATAN2_CFLAGS@|$ATAN2_CFLAGS|g" \
   -e "s|@SIMD_CFLAGS@|$SIMD_CFLAGS|g" \
   -e "s|@OPENMP_CFLAGS@|$OPENMP_CFLAGS|g" \
   -e "s|@OPENMP_CXXFLAGS@|$OPENMP_CXXFLAGS|g" \

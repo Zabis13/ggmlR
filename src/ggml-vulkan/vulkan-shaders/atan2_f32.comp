@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GGMLR_ATAN2_GLSL
+#include "ggmlr_atan2.h"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint n; } p;
+layout(std430, binding = 0) readonly buffer Y { uint y_words[]; };
+layout(std430, binding = 1) readonly buffer X { uint x_words[]; };
+layout(std430, binding = 2) writeonly buffer Out { uint angles[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) angles[i] = ggmlr_atan2_bits(y_words[i], x_words[i]);
+}

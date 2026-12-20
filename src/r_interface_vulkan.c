@@ -8,6 +8,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "r_ptr_check.h"
+#include "ggml-vulkan/vulkan-shaders/ggmlr_atan2.h"
 
 #ifdef GGML_USE_VULKAN
 #include "ggml-vulkan.h"
@@ -16,6 +17,45 @@
 // ============================================================================
 // Vulkan Backend Functions
 // ============================================================================
+
+// Raw words preserve signed zeros, NaN payloads and subnormal inputs.
+#ifdef GGML_USE_VULKAN
+extern bool ggml_vk_atan2_f32_run(ggml_backend_t, const void *, const void *, void *, uint32_t);
+#endif
+
+SEXP R_ggml_atan2_f32(SEXP y, SEXP x, SEXP backend_ptr) {
+    if (TYPEOF(x) != RAWSXP || TYPEOF(y) != RAWSXP ||
+        XLENGTH(x) != XLENGTH(y) || XLENGTH(x) % 4 != 0)
+        error("Expected equal-length vectors of binary32 words");
+    const R_xlen_t n = XLENGTH(x) / 4;
+    SEXP out = PROTECT(allocVector(RAWSXP, XLENGTH(x)));
+    const Rbyte *yp = RAW(y), *xp = RAW(x);
+    Rbyte *op = RAW(out);
+    if (backend_ptr == R_NilValue) {
+        for (R_xlen_t j = 0; j < n; ++j) {
+            uint32_t a, b;
+            memcpy(&a, yp + 4*j, 4);
+            memcpy(&b, xp + 4*j, 4);
+            uint32_t result = ggmlr_atan2_bits(a, b);
+            memcpy(op + 4*j, &result, 4);
+        }
+    } else {
+#ifdef GGML_USE_VULKAN
+        ggml_backend_t backend = (ggml_backend_t)r_ptr_required(backend_ptr, "ggml_atan2_f32");
+        // 128 threads per group. Stay below the guaranteed dispatch limit.
+        for (R_xlen_t j = 0; j < n; ) {
+            uint32_t k = (uint32_t)(n - j > 4194304 ? 4194304 : n - j);
+            if (!ggml_vk_atan2_f32_run(backend, yp + 4*j, xp + 4*j, op + 4*j, k))
+                error("atan2_f32 requires a Vulkan backend, RTE32 and verified NoContraction SPIR-V");
+            j += k;
+        }
+#else
+        error("ggmlR was built without Vulkan");
+#endif
+    }
+    UNPROTECT(1);
+    return out;
+}
 
 // Check if Vulkan support is compiled in
 SEXP R_ggml_vulkan_is_available(void) {

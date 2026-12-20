@@ -2,6 +2,7 @@
 
 * `ggml_crossprod_f64()` and `ggml_tcrossprod_f64()` compute matrix cross products in double precision on Vulkan GPUs.
 * `ggml_dot_f64()`, `ggml_sum_f64()`, `ggml_mean_f64()` and `ggml_cumsum_f64()` support double-precision GPU computation with automatic CPU fallback.
+* `ggml_atan2_f32()` uses the same single-precision approximation on CPUs and Vulkan GPUs.
 
 # ggmlR 0.9.3
 

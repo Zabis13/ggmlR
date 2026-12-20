@@ -1128,6 +1128,7 @@ void process_shaders() {
     // UMAP SGD layout step: types are fixed (float coords / uint edges) inside
     // the shader, so no A_TYPE/D_TYPE variants are needed.
     string_to_spv("umap_sgd", "umap_sgd.comp", {});
+    string_to_spv("atan2_f32", "atan2_f32.comp", {});
 
     // Pairwise squared-distance matrix: fixed f32 types, no variants.
     string_to_spv("pairwise_dist", "pairwise_dist.comp", {});
