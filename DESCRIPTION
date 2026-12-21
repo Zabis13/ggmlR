@@ -35,6 +35,7 @@ Description: Provides 'R' bindings to the 'GGML' tensor library for machine
     underlying library.
 Depends: R (>= 4.1.0)
 Imports:
+    later (>= 1.4.4),
     generics,
     R6,
     methods,

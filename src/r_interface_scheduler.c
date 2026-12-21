@@ -8,6 +8,7 @@
 #include "ggml-cpu.h"
 #include "r_ptr_check.h"
 #include "r_sched_threads.h"
+#include "r_ggml_log.h"
 #include <stdlib.h>  // malloc/free; previously arrived transitively
 
 // r_interface_custom.c -- CPU-only guard for GGML_OP_CUSTOM nodes.
@@ -325,7 +326,7 @@ static bool r_ggml_trace_eval_cb(struct ggml_tensor * t, bool ask, void * user_d
     }
     free(buf);
 
-    REprintf("[trace] %-34s %-12s ne=[%lld,%lld,%lld,%lld] sum=%.6f min=%.6f max=%.6f\n",
+    r_ggml_fprintf(NULL, "[trace] %-34s %-12s ne=[%lld,%lld,%lld,%lld] sum=%.6f min=%.6f max=%.6f\n",
             t->name[0] ? t->name : "<unnamed>", ggml_op_name(t->op),
             (long long) t->ne[0], (long long) t->ne[1],
             (long long) t->ne[2], (long long) t->ne[3],

@@ -87,7 +87,34 @@ utils::globalVariables(c("object", "new_data", "self", "super", "private"))
   invisible(TRUE)
 }
 
+# Drain after native calls, including errors. Use the base primitive here
+# and in the wake handler to avoid recursing through our namespace wrapper.
+.Call <- function(...) {
+  on.exit(base::.Call(R_ggml_log_drain))
+  base::.Call(...)
+}
+
+.log_watch <- new.env(parent = emptyenv())
+.watch_logs <- function(fd) {
+  .log_watch$cancel <- later::later_fd(function(...) {
+    if (!isTRUE(.log_watch$active)) return(invisible(NULL))
+    on.exit(if (isTRUE(.log_watch$active)) .watch_logs(fd))
+    base::.Call(R_ggml_log_drain)
+  }, readfds = fd, loop = later::global_loop())
+}
+
+.stop_logs <- function() {
+  .log_watch$active <- FALSE
+  if (is.function(.log_watch$cancel)) .log_watch$cancel()
+  .log_watch$cancel <- NULL
+  base::.Call(R_ggml_log_close)
+}
+
 .onLoad <- function(libname, pkgname) {
+  fd <- base::.Call(R_ggml_log_open)
+  on.exit(.stop_logs())
+  .log_watch$active <- TRUE
+  .watch_logs(fd)
   # Redirect GGML log messages through R's logging system.
   # The R callback suppresses DEBUG-level messages (scheduler realloc,
   # graph allocation internals) while forwarding INFO/WARN/ERROR.
@@ -132,9 +159,11 @@ utils::globalVariables(c("object", "new_data", "self", "super", "private"))
           function(...) .register_mlr3pipelines())
   setHook(packageEvent("mlr3pipelines", "attach"),
           function(...) .register_mlr3pipelines())
+  on.exit(NULL) # Keep the watch until namespace unload.
 }
 
 .onUnload <- function(libpath) {
+  on.exit(.stop_logs())
   if (requireNamespace("mlr3", quietly = TRUE)) {
     learners <- utils::getFromNamespace("mlr_learners", ns = "mlr3")
     if (learners$has("classif.ggml")) learners$remove("classif.ggml")

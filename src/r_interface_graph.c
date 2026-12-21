@@ -10,6 +10,7 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 #include "r_ptr_check.h"
+#include "r_ggml_log.h"
 
 #ifdef _OPENMP
 #undef match  // R defines 'match' macro that conflicts with OpenMP pragma
@@ -6110,16 +6111,16 @@ static void r_ggml_log_callback(enum ggml_log_level level, const char * text, vo
             break;
         case GGML_LOG_LEVEL_INFO:
         case GGML_LOG_LEVEL_CONT:
-            Rprintf("%s", text);
+            r_ggml_printf("%s", text);
             break;
         case GGML_LOG_LEVEL_WARN:
-            REprintf("Warning: %s", text);
+            r_ggml_fprintf(NULL, "Warning: %s", text);
             break;
         case GGML_LOG_LEVEL_ERROR:
-            REprintf("Error: %s", text);
+            r_ggml_fprintf(NULL, "Error: %s", text);
             break;
         default:
-            Rprintf("%s", text);
+            r_ggml_printf("%s", text);
             break;
     }
 }

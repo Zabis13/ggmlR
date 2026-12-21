@@ -43,15 +43,6 @@
 #include <stdlib.h>
 #include <stdarg.h>
 
-/*
- * Pre-define GGML_ATTRIBUTE_FORMAT as empty to avoid format warnings.
- * The 'printf' token in __attribute__((format(printf, ...))) would get
- * macro-replaced to 'r_ggml_printf' (which GCC doesn't recognize as a
- * valid format function archetype). Disabling format checking is acceptable
- * since it's optional compiler verification, not runtime functionality.
- */
-#define GGML_ATTRIBUTE_FORMAT(...)
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -66,7 +57,7 @@ extern "C" {
 #  if defined(__MINGW32__) || defined(__MINGW64__)
 #    define R_GGML_FORMAT_PRINTF(fmt_idx, first_arg) __attribute__((format(gnu_printf, fmt_idx, first_arg)))
 #  else
-#    define R_GGML_FORMAT_PRINTF(fmt_idx, first_arg) __attribute__((format(printf, fmt_idx, first_arg)))
+#    define R_GGML_FORMAT_PRINTF(fmt_idx, first_arg) __attribute__((format(__printf__, fmt_idx, first_arg)))
 #  endif
 #  define R_GGML_NORETURN __attribute__((noreturn))
 #else

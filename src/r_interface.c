@@ -4,6 +4,12 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "r_ptr_check.h"
+#include "r_ggml_log.h"
+
+extern SEXP R_ggml_log_open(void);
+extern SEXP R_ggml_log_drain(void);
+extern SEXP R_ggml_log_close(void);
+extern SEXP R_ggml_log_probe(SEXP);
 
 // Custom-op registry (defined in r_interface_custom.c); exported to downstream
 // packages via R_RegisterCCallable in R_init_ggmlR.
@@ -1486,6 +1492,10 @@ SEXP R_ggmlr_obj_addr(SEXP x) {
 }
 
 static const R_CallMethodDef CallEntries[] = {
+    {"R_ggml_log_open",  (DL_FUNC) &R_ggml_log_open,  0},
+    {"R_ggml_log_drain", (DL_FUNC) &R_ggml_log_drain, 0},
+    {"R_ggml_log_close", (DL_FUNC) &R_ggml_log_close, 0},
+    {"R_ggml_log_probe", (DL_FUNC) &R_ggml_log_probe, 1},
     // Context management
     {"R_ggml_init",    (DL_FUNC) &R_ggml_init,    2},
     {"R_ggml_free",    (DL_FUNC) &R_ggml_free,    1},
@@ -2333,6 +2343,8 @@ static const R_CallMethodDef CallEntries[] = {
 void R_init_ggmlR(DllInfo *dll) {
     R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
+    R_RegisterCCallable("ggmlR", "ggmlR_get_log_api_v1",
+                        (DL_FUNC) &ggmlR_get_log_api_v1);
 
     // Let downstream C code register custom-op kernels by name. See
     // inst/include/ggmlR.h and r_interface_custom.c.

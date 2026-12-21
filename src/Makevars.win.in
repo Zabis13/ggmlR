@@ -81,7 +81,7 @@ PKG_CXXFLAGS = $(OPENMP_CXXFLAGS) $(SIMD_CFLAGS)
 # -static-libstdc++ -static-libgcc: give this module ONE consistent C++ runtime
 # (Rtools/MinGW) instead of relying on a shared libstdc++-6.dll that could differ
 # between modules. sd2R must do the same.
-PKG_LIBS = $(OPENMP_CXXFLAGS) $(VULKAN_LIBS) -lpthread -static-libstdc++ -static-libgcc
+PKG_LIBS = $(OPENMP_CXXFLAGS) $(VULKAN_LIBS) -lpthread -static-libstdc++ -static-libgcc -lws2_32
 
 # GGML library objects (for static library export)
 GGML_OBJECTS = \
@@ -115,6 +115,7 @@ ONNX_OBJECTS = \
 # library built from GGML_OBJECTS is linked by llamaR/sd2R, and the differential
 # backend test has no business shipping inside it.
 R_INTERFACE_OBJECTS = \
+  r_log_queue.o \
   r_interface.o r_interface_graph.o r_interface_vulkan.o r_interface_scheduler.o \
   r_interface_opt.o r_interface_backend.o r_interface_quants.o r_interface_gguf.o \
   r_interface_custom.o r_custom_kernels.o r_umap_sgd.o r_per_tree.o \
@@ -138,7 +139,6 @@ staticlib: $(GGML_OBJECTS)
 	mkdir -p ../inst/lib
 	rm -f ../inst/lib/$(STATICLIB)
 	$(AR) rcs ../inst/lib/$(STATICLIB) $(GGML_OBJECTS)
-	strip --strip-debug ../inst/lib/$(STATICLIB) 2>/dev/null || true
 
 # R interface files and r_ggml_io.c include R headers (R.h, Rinternals.h)
 # which contain __attribute__((format(printf, ...))). Our macro
@@ -148,6 +148,7 @@ staticlib: $(GGML_OBJECTS)
 # These files use only R API (Rprintf, Rf_error), not stdio printf/fprintf,
 # so they don't need the redirections.
 r_ggml_io.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
+r_log_queue.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface_graph.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL
 r_interface_vulkan.o: PKG_CPPFLAGS += -DR_GGML_IO_IMPL

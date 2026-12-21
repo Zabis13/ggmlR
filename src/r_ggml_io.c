@@ -24,6 +24,24 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Print.h>
+#include <stdatomic.h>
+#include "r_ggml_log.h"
+
+static _Atomic(const ggmlR_log_api *) log_api;
+
+void r_ggml_bind_log(const ggmlR_log_api *api) {
+    atomic_store(&log_api, api);
+}
+
+void r_ggml_flush_log(void) {
+    const ggmlR_log_api *api = atomic_load(&log_api);
+    if (api) api->flush();
+}
+
+static void log_message(int diagnostic, const char *format, va_list args) {
+    const ggmlR_log_api *api = atomic_load(&log_api);
+    if (api) api->print(diagnostic, format, args);
+}
 
 /* Non-NULL sentinels for stderr/stdout — the actual pointer value is never
  * dereferenced; our wrappers ignore the stream argument entirely. */
@@ -38,14 +56,14 @@ int r_ggml_fprintf(FILE *stream, const char *format, ...) {
     (void)stream;
     va_list args;
     va_start(args, format);
-    REvprintf(format, args);
+    log_message(1, format, args);
     va_end(args);
     return 0;
 }
 
 int r_ggml_vfprintf(FILE *stream, const char *format, va_list args) {
     (void)stream;
-    REvprintf(format, args);
+    log_message(1, format, args);
     return 0;
 }
 
@@ -56,13 +74,13 @@ int r_ggml_vfprintf(FILE *stream, const char *format, va_list args) {
 int r_ggml_printf(const char *format, ...) {
     va_list args;
     va_start(args, format);
-    Rvprintf(format, args);
+    log_message(0, format, args);
     va_end(args);
     return 0;
 }
 
 int r_ggml_vprintf(const char *format, va_list args) {
-    Rvprintf(format, args);
+    log_message(0, format, args);
     return 0;
 }
 
@@ -70,7 +88,7 @@ int r_ggml_vprintf(const char *format, va_list args) {
  * puts replacement
  */
 int r_ggml_puts(const char *s) {
-    Rprintf("%s\n", s);
+    r_ggml_printf("%s\n", s);
     return 0;
 }
 
@@ -78,7 +96,7 @@ int r_ggml_puts(const char *s) {
  * putchar replacement
  */
 int r_ggml_putchar(int c) {
-    Rprintf("%c", c);
+    r_ggml_printf("%c", c);
     return c;
 }
 
@@ -95,7 +113,7 @@ int r_ggml_fflush(FILE *stream) {
  */
 int r_ggml_fputs(const char *s, FILE *stream) {
     (void)stream;
-    REprintf("%s", s);
+    r_ggml_fprintf(stream, "%s", s);
     return 0;
 }
 

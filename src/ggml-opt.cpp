@@ -17,10 +17,8 @@
 #include <sstream>
 #include <vector>
 
-// Use R's REprintf for stderr output — fprintf(stderr,...) crashes in C++ within R packages
-// because R may redirect stderr and the C++ runtime sees a different (invalid) symbol.
-#include <R_ext/Print.h>
-#define GGML_OPT_LOG(...) REprintf(__VA_ARGS__)
+// r_ggml_compat.h routes this through the shared, thread-aware log sink.
+#define GGML_OPT_LOG(...) r_ggml_fprintf(nullptr, __VA_ARGS__)
 #define GGML_OPT_FFLUSH() do { } while(0)
 
 // Get batch size from the last dimension of an N-D tensor.

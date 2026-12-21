@@ -433,7 +433,7 @@ echo "Syncing public headers to inst/include/..."
 mkdir -p inst/include
 for h in ggml.h ggml-alloc.h ggml-backend.h ggml-backend-impl.h ggml-common.h \
           ggml-cpp.h ggml-cpu.h ggml-impl.h ggml-opt.h ggml-quants.h \
-          ggml-threading.h ggml-vulkan.h gguf.h r_ggml_compat.h; do
+          ggml-threading.h ggml-vulkan.h gguf.h r_ggml_compat.h r_ggml_log.h; do
   if [ -f "src/$h" ]; then
     cp "src/$h" "inst/include/$h"
   fi
